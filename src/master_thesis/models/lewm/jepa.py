@@ -25,13 +25,22 @@ class JEPA(nn.Module):
     pred_proj      -- MLP 192->2048->192; post-processes the predictor's output.
     action_decoder -- optional (Delta-JEPA): MLP 192->512->7, the action behind a latent difference.
     fact_decoder   -- optional (fact heads): MLP 192->512->47, the game facts of FACT_HEADS from one latent.
+    factor_decoder -- optional (factor heads): the discovered factors from one latent (or from the factor channel's latent).
+    factor_encoder / factor_predictor -- optional (factor channel): a small latent of the discovered factors read from the grid
+                      (GridEncoder) next to the frozen state latent, and its one-move predictor; the planner adds its distance.
+    patch_predictor -- optional (patch channel): PatchGridPredictor, the 8 x 8 grid of the encoder's patch tokens one move ahead, next to
+                      the frozen state latent; the planner adds its distance (distance "patch").
 
   Training uses only encode() + predict()
   Inference uses CEM = rollout()/criterion()/get_cost()
   """
-  def __init__(self, encoder, predictor, action_encoder, projector=None, pred_proj=None, action_decoder=None, fact_decoder=None, factor_decoder=None, ):
+  def __init__(self, encoder, predictor, action_encoder, projector=None, pred_proj=None, action_decoder=None, fact_decoder=None, factor_decoder=None,
+               factor_encoder=None, factor_predictor=None, patch_predictor=None, ):
     super().__init__()
+    self.patch_predictor = patch_predictor  # patch channel (optional): the grid of patch tokens one move ahead. None = none, so older runs still load.
     self.factor_decoder = factor_decoder  # factor heads (optional): the look of the screen regions and four numbers per object family found by training/factor_discovery.py. None = none.
+    self.factor_encoder = factor_encoder  # factor channel (optional): the discovered factors' own small latent, from the grid. None = none, so older runs still load.
+    self.factor_predictor = factor_predictor  # factor channel (optional): that latent one move ahead
 
     self.encoder = encoder
     self.predictor = predictor
@@ -125,10 +134,55 @@ class JEPA(nn.Module):
 
     GETS:    emb -- latents [..., 192], real or imagined.
     DOES:    one MLP over the feature dim, flattened as in decode_facts.
-    RETURNS: outputs [..., sum of the codebook sizes + 4 per family]; training/lewm.py splits them per region (cfg.factors.sizes)
-             and per family.
+    RETURNS: outputs [..., sum of the codebook sizes + 4 per family (+ one class per shape of each family, extensions.object_looks)];
+             training/lewm.py splits them per region (cfg.factors.sizes) and per family (cfg.factors.object_templates).
     """
     return self.factor_decoder(emb.reshape(-1, emb.size(-1))).reshape(*emb.shape[:-1], -1)
+
+  def encode_factors(self, grids):
+    """
+    The factor channel's encoder (training/lewm.py extensions.factor_channel): a small latent of the discovered factors, read from
+    the grid itself, next to the state latent, which stays as it was (frozen): the discovered factors get room there without
+    distorting the state latent the planner walks by.
+
+    GETS:    grids -- colour indices [..., 4096], any leading shape.
+    DOES:    the GridEncoder on every grid.
+    RETURNS: factor latents [..., channel size].
+    """
+    return self.factor_encoder(grids.reshape(-1, grids.shape[-1])).reshape(*grids.shape[:-1], -1)
+
+  def encode_grid(self, pixels):
+    """
+    The patch channel's grid (training/lewm.py extensions.patch_channel): the encoder's patch tokens of patch_predictor.layer, 2 x 2 of them
+    stacked into one grid token and normalised (PatchGridPredictor.stack).
+
+    GETS:    pixels -- images [N, 3, 224, 224].
+    RETURNS: grids [N, 64, 4 * 192].
+    """
+    output = self.encoder(pixels.float(), interpolate_pos_encoding=True, output_hidden_states=True)
+    return self.patch_predictor.stack(output.hidden_states[self.patch_predictor.layer][:, 1:])
+
+  def predict_grid(self, grid, emb, act_emb):
+    """
+    The patch channel's predictor: the grid one move ahead.
+
+    GETS:    grid -- grids [N, 64, 4 * 192]; emb -- the state latents of the same states [N, 192] (where the source model puts the player);
+             act_emb -- the action latents of the moves taken there [N, 192].
+    RETURNS: the grids after the moves [N, 64, 4 * 192].
+    """
+    return self.patch_predictor(grid, emb, act_emb)
+
+  def predict_factors(self, factors, emb, act_emb):
+    """
+    The factor channel's predictor: the factor latent one move ahead.
+
+    GETS:    factors -- factor latents [..., channel size]; emb -- the state latents of the same states [..., 192] (where the
+             player is: on a changer or not); act_emb -- the action latents of the moves taken there [..., 192].
+    DOES:    an MLP on the three joined gives the change of the factor latent (zero when nothing changes is easy to learn).
+    RETURNS: the next factor latents [..., channel size].
+    """
+    joined = torch.cat([factors, emb, act_emb], dim=-1)
+    return factors + self.factor_predictor(joined.reshape(-1, joined.shape[-1])).reshape(*factors.shape)
 
   def predict_rollout(self, emb, act_emb, history_size: int = 3):
     """

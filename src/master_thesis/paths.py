@@ -19,7 +19,7 @@ import os
 from datetime import datetime
 from pathlib import Path
 
-MODEL_KINDS = ("lewm", "ppo", "d_jepa")  # allowed sub-folders of models/ (d_jepa: rankers fitted on top of a LeWM checkpoint, training/d_jepa.py)
+MODEL_KINDS = ("lewm", "ppo", "d_jepa", "factor_dynamics", "goal_distance", "latent_projection")  # allowed sub-folders of models/ (d_jepa: rankers fitted on top of a LeWM checkpoint, training/d_jepa.py; factor_dynamics / goal_distance / latent_projection: training/factor_dynamics.py, training/goal_distance.py, training/latent_projection.py)
 
 
 def stablewm_home() -> Path:
@@ -68,6 +68,11 @@ def d_jepa_data_dir(game_id: str, name: str) -> Path:
 def facts_data_dir(game_id: str, dataset: str) -> Path:
   """Folder of the game facts of every row of a dataset (environments/arc_facts.py), read by training/lewm.py."""
   return stablewm_home() / "datasets" / game_folder(game_id) / f"{dataset}_facts"  # e.g. datasets/ls20/syn1000_train_facts
+
+
+def factor_targets_dir(game_id: str, dataset: str, tag: str) -> Path:
+  """Folder of the discovered factors' training targets for every row of a dataset (training/factor_targets.py), read by training/lewm.py."""
+  return stablewm_home() / "datasets" / game_folder(game_id) / f"{dataset}_factors" / tag  # e.g. datasets/ls20/syn1000_train_factors/multi
 
 
 def evaluation_dir(game_id: str) -> Path:

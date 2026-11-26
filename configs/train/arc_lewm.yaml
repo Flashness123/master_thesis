@@ -14,6 +14,7 @@ hydra:
     dir: .  # no outputs/<date>/<time>/ folder
 seed: 3072
 checkpoint_every_steps: 10000  # save checkpoints/step<N>.ckpt (full state) + weights_step<N>.pt; null = only the final weights
+resume_from: null  # absolute path to a full checkpoint (checkpoints/step<N>.ckpt) to continue from: weights, optimizer, learning-rate schedule and step (same trainer.max_steps as that run)
 
 planning:  # evaluate in the real ARC game during training along human solutions (PlanningEvaluation in training/lewm.py): planning/*, waypoints/*, next_state/*; every_steps: null = off
   every_steps: null
@@ -33,6 +34,9 @@ img_size: 224
 embed_dim: 192
 sampling:
   success_probability_sampling: 0.2
+  change_share: 0.0  # share of the draws for train windows with a look change inside (an object of a family with several looks changes it in place: a key that turns); needs factors.targets (change.npy); 0 = off
+  change_exclude_levels: [4]  # levels whose windows never get those extra draws: level 4 holds the training data's only shape changer, whose changes must stay unseen until test time
+  change_max_rate: 0.01  # only the look changes of families that change their look in at most this share of the rows count (rare events; a family whose look changes often is not one)
 
 extensions:  # defaults = plain LeWM (one_step_loss only); switch on the additions from later papers (their settings are under loss.*)
   one_step_loss: true  # LeWM's own teacher-forced one-step prediction loss; can run alone, with rollout_loss, or be replaced by it (at least one of the two)
@@ -45,10 +49,31 @@ extensions:  # defaults = plain LeWM (one_step_loss only); switch on the additio
   object_heads: false  # four numbers per object family found by training/factor_discovery.py --objects (how many objects, their area, the row and column of their centre), from real and imagined latents (adds 4 outputs per family to model.factor_decoder and loss.objects); needs factors.path
   counterfactual_objects: false  # with object_heads: one frame per window is also shown with one object of a family removed (filled with the frame's most common colour): one refill taken
   counterfactual_factors: false  # with factor_heads: one frame per window is also shown with another look of one region, taken from its codebook (looks seen in the data)
+  object_looks: false  # with object_heads: also which of its family's shapes each object shows (one class per shape; adds them to model.factor_decoder and loss.looks): a symbol that turns or changes its outline keeps count, area and centre
+  object_maps: false  # with object_heads: also where each family's objects are, a 16 x 16 map of the 4x4 patches holding an object's top-left pixel (adds 256 outputs per family to model.factor_decoder and loss.maps), so the latent holds where a changer or goal is, not only their centre
+  move_objects: false  # with object_heads and factors.targets: one more frame per window shows every object of one family whose position varies between levels at other free floor places, on the grid objects move on in play; its targets derived from the stored ones. Position heads otherwise learn which level it is and look the objects up
+  move_in_counterfactuals: false  # with move_objects: the region and object counterfactual frames also move one movable family (3 moved frames per window instead of 1, no more frames to encode)
+  swap_in_counterfactuals: false  # with swap_objects and counterfactual frames: every counterfactual frame also shows one object in another look of its size (a goal symbol, the key), so looks that only differ between levels get read, not recalled
+  shuffle_windows: false  # with move_objects: in a share of the windows (factors.shuffle_share) every movable family that stays unchanged and out of the player's one-move reach in all the window's frames gets new places, the same in every frame (real dynamics, another layout; its places can only be read from the frame)
+  swap_objects: false  # with counterfactual_objects: the object gets another shape of its family with the same size, at the same place, instead of being removed (where its family has one; else it is removed)
+  room_floor: false  # with counterfactual frames: each counterfactual latent (of the kinds in loss.room.kinds) must lie at least loss.room.floor moves from its original's (a hinge, pushes only below it), so the latent-distance planner can tell them apart
+  factor_channel: false  # with factor / object heads and init_weights: the source model stays frozen and a small factor channel learns next to it (model.factor_encoder on the grid, model.factor_predictor; the heads read the channel's latent, counterfactuals and room_floor act on it; loss.channel); the planner adds its distance (lewm_analysis distance "channel")
+  patch_channel: false  # with init_weights: the source model stays frozen and model.patch_predictor learns to imagine the 8 x 8 grid of its encoder's patch tokens (the planner's distance "patch")
   counterfactual_keys: false  # with fact_heads and/or latent_shaping: one frame per window is also shown with another key shape, colour or rotation (key_patches.npz of the facts), the only frames that differ in one key property alone
 
 factors:  # extensions.factor_heads / object_heads
   path: null  # folder with factors.npz / factors.json written by training/factor_discovery.py (absolute, or relative to $STABLEWM_HOME)
+  move_min_places: 20  # extensions.move_objects: a family is moved when its objects take at least this many top-left positions in the stored rows (the status bar and the key box take a handful)
+  move_families_per_frame: 1  # extensions.move_objects: families moved in each frame that moves (each one not moved or otherwise changed in it yet)
+  move_reachable: false  # extensions.move_objects: only to floor connected to the player (the family whose place changes most within episodes, variation.json), so moved layouts stay ones the game could show
+  move_reach_steps: 128  # move_reachable: how far (pixels, 8-neighbourhood steps) the reachable floor is grown from the player
+  move_background_pieces: true  # extensions.move_objects with multi-colour factors: also move one-colour families (areas of a background colour: pockets, platforms; the level's structure, unrecognisable elsewhere)
+  move_margin: false  # extensions.move_objects: a moved object may only touch floor and background colours, not another object (touching objects break each other's match)
+  shuffle_share: 0.5  # extensions.shuffle_windows: share of the windows shuffled (never sampling.change_exclude_levels)
+  shuffle_in_validation: false  # extensions.shuffle_windows also in validation, with val/shuffle_targets_exact (derived targets of the shuffled frames vs matching them): for checks, not for runs
+  events: false  # read factors.targets' events.npy (training/factor_targets.py: per row and family a look change in place / a count change): for loss.heads.event_boost and the change sampler
+  targets: null  # the same factors' targets precomputed for every row of data.dataset (training/factor_targets.py; absolute, or relative to $STABLEWM_HOME): read instead of matched on every step
+  channel_dim: 32  # extensions.factor_channel: size of the factor channel's latent
 
 wm:
   history_size: 3  # latents the predictor attends to; LeWM's one-step loss uses windows of history_size + 1 = 4 frames
@@ -84,12 +109,16 @@ optimizer:
   weight_decay: 1e-3
 
 
+patch:  # extensions.patch_channel
+  stats_batches: 8  # training batches whose frames set the grid's per-number mean and spread before training
+
 loss:
   one_step:  # extensions.one_step_loss
     weight: 1.0
   rollout:  # extensions.rollout_loss
     weight: 1.0
     discount: 0.95  # gamma: step k of the rollout loss is weighted by gamma^(k-1) (Semigroup-JEPA's best value)
+    change_weight: 1.0  # a target from a look change on (factors.targets change: an object keeps its place and shows another look, a key that turns) counts this many times in its step's mean, as if drawn that much more often; not for sampling.change_exclude_levels; 1 = off
     context: ${wm.history_size}  # most real frames a rollout starts from. Every batch rolls out from 1, 2, ..., context real frames to the same K targets and averages the
                                  # losses, like LeWM's one-step loss trains every context length at once: a plan starts from one real frame (the planner only gets the
                                  # current one), longer real histories teach the predictor to use them. Runs before 24.10.26 have no key: they started from 1 real frame
@@ -107,6 +136,32 @@ loss:
     weight: 0.5  # as loss.facts
   objects:  # extensions.object_heads
     weight: 0.5  # squared error of the four numbers (count / largest count, area / largest area, centre / 64; the centre only where the family has objects), the mean over all
+  looks:  # extensions.object_looks
+    weight: 0.5  # cross-entropy of the shape per family (against its objects per shape), the mean over the families with more than one shape; as loss.factors
+  maps:  # extensions.object_maps
+    weight: 0.05  # binary cross-entropy summed over a map's 256 patches, the mean over families and latents: about 10 for a head that knows only how many objects a family has (2 objects: 2 ln 128 + ~2), 0 for one that knows where;
+                  # x 0.05 = about 0.5, the size of the look and object terms (0.5 x ~1)
+  heads:  # every discovered-factor head (factor_heads, object_heads)
+    warmup_steps: 0  # for this many optimizer steps the heads read detached latents (they learn on the features as they are, no gradient into the encoder or predictor yet), then as usual: LP-FT (Kumar et al. 2022)
+    variation: false  # weight every head's targets by how they vary in the training data (factors.targets' variation.json, training/factor_targets.py): within-episode
+                      # share of the variance, so targets fixed per level ("which level is this") pull less; each head keeps its loss.<head>.weight in total
+    variation_floor: 0.1  # the weight of a target that never changes within an episode, before the scaling to mean 1 (one that only changes within episodes: 1)
+    variation_moves: moved  # with extensions.move_objects, where a movable family's place (centre, map) counts as varying (share 1): "moved" only in the frames that moved it
+                            # (elsewhere it can be recalled from the level: its measured share), "all" in every frame
+    frame_floor: null  # loss.heads.variation: the floor of places (centre, map) and looks, what the counterfactual frames change (null = variation_floor); low = recalling
+                       # a place or look fixed per level gains little in the unchanged frames, the changed frames carry those heads
+    event_boost: 1.0  # with factors.events: on the imagined latents after an event of a family its look (look change) or count, area and map (count change) count this many times
+    keep_total: false  # the frame and event boosts only move weight between latents and targets: each head's mean weight stays as loss.heads.variation gives it
+  room:  # extensions.room_floor
+    weight: 1.0  # the hinge max(0, sqrt(floor) - sqrt(room)) on the distance (not its square) is at most sqrt(floor) and vanishes once every counterfactual frame has its room
+    floor: 0.05  # in moves (squared latent distance / the median one of the window's moves): about 5x the planner's imagination error per move (0.002-0.01 on level 5),
+                 # far below the engine fact heads' key-shape room (0.24) and the 1 move of the test-time keyonly run that broke navigation
+    kinds: [objects]  # which counterfactual frames get the floor: objects (removed or swapped) and / or regions (another look); regions get room from their heads anyway (energy bar ~0.2-0.4)
+                      # with extensions.factor_channel the room is measured in the channel's own units (no moves there): floor 1 = every counterfactual change at least distance 1
+  patch:  # extensions.patch_channel
+    weight: 1.0  # the grid rollout's squared error (per number, normalised tokens), discounted per step as loss.rollout
+  channel:  # extensions.factor_channel
+    weight: 1.0  # squared error of the channel's imagined latents (from 1 real frame along the window's actions, over the frozen model's imagined state latents) against its latents of the real frames, those detached (the heads and the room keep the channel from collapsing)
   facts:  # extensions.fact_heads
     weight: 0.5  # the mean over the heads starts near 1.7 (cross-entropies of 4-12 classes) and so begins at the size of Delta-JEPA's action term (0.5 * ln 7)
   shaping:  # extensions.latent_shaping

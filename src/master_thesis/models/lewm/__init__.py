@@ -1,10 +1,12 @@
 from .jepa import JEPA
-from .modules import ARPredictor, Embedder, MLP, SIGReg
+from .modules import ARPredictor, Embedder, GridEncoder, MLP, PatchGridPredictor, SIGReg
 
 __all__ = [
     "JEPA",
     "ARPredictor",
     "Embedder",
+    "GridEncoder",
     "MLP",
+    "PatchGridPredictor",
     "SIGReg",
 ]

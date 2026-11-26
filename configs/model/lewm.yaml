@@ -45,7 +45,32 @@ factor_decoder:  # factor / object heads: the look of every screen region and fo
   _target_: master_thesis.models.lewm.MLP
   input_dim: ${embed_dim}
   hidden_dim: 512
-  output_dim: null  # set by training/lewm.py: the sum of the regions' codebook sizes + 4 per object family
+  output_dim: null  # set by training/lewm.py: the sum of the regions' codebook sizes + 4 per object family (+ the shapes of every family with extensions.object_looks)
+
+factor_encoder:  # factor channel: the discovered factors' own small latent, read from the grid; built only with extensions.factor_channel (training/lewm.py drops it otherwise)
+  _target_: master_thesis.models.lewm.GridEncoder
+  colours: 16
+  output_dim: ${factors.channel_dim}
+  hidden: 512
+
+factor_predictor:  # factor channel: that latent one move ahead, from it, the state latent and the action latent; built only with extensions.factor_channel
+  _target_: master_thesis.models.lewm.MLP
+  input_dim: null  # set by training/lewm.py: factors.channel_dim + 2 * embed_dim
+  hidden_dim: 512
+  output_dim: ${factors.channel_dim}
+
+patch_predictor:  # patch channel: the 8 x 8 grid of the frozen encoder's patch tokens (2 x 2 stacked, nothing averaged) one move ahead; built only with extensions.patch_channel
+  _target_: master_thesis.models.lewm.PatchGridPredictor
+  token_dim: ${embed_dim}
+  layer: 6  # the ViT layer whose patch tokens make the grid (eval/changer_diagnostics.py: layer 6 holds the changers best)
+  patches: 16  # 224 / 14 patch tokens per side
+  slot_dim: 64  # what the shared slot layer keeps of each patch token (inside the predictor only; targets stay the full tokens)
+  width: 256
+  depth: 4
+  heads: 8
+  dim_head: 32
+  mlp_dim: 1024
+  cond_dim: ${embed_dim}
 
 projector:
   _target_: master_thesis.models.lewm.MLP

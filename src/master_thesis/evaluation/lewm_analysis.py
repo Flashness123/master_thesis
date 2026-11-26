@@ -152,8 +152,14 @@ EXPERIMENT_PARAMETERS = {"full": {
   "topk": 30,                   # CEM: how many of the best sequences the next round learns from
   "replan_every": 5,            # actions of a plan played before planning again
   "cost_on": "path",            # score a plan by its closest imagined point to the goal ("path") or its last imagined state ("end")
-  "distance": "latent",         # ExhaustivePlanner: how far an imagined state is from the goal: the squared latent distance ("latent") or D^2 of the facts its fact heads read ("facts", only for runs with extensions.fact_heads)
+  "distance": "latent",         # ExhaustivePlanner: how far an imagined state is from the goal: the squared latent distance ("latent"), D^2 of the facts its fact heads read ("facts", only for runs with extensions.fact_heads),
+                                # or the latent distance plus the mismatch of the discovered factors its factor / object heads read ("factors", runs with extensions.factor_heads / object_heads; needs factor_layout)
+                                # or the latent distance plus the factor channel's distance ("channel", runs with extensions.factor_channel)
+                                # or the latent distance plus the mismatch of the factors predicted by factor dynamics ("dynamics", needs factor_dynamics: training/factor_dynamics.py load_factor_dynamics)
+                                # or the learned goal distance ("goal") or the latent distance plus it ("goal+latent"), needs goal_distance: training/goal_distance.py load_goal_distance
+  "goal_weight": 1.0,           # distance "goal+latent": one discounted move of goal distance costs this many moves of latent distance
   "fact_weights": {"position": 1.0, "energy": 0.01, "refill": 4.0, "shape": 4.0, "colour": 4.0, "rotation": 4.0},  # D^2 = position |dp|^2 + energy de^2 + refill P(refills differ) + shape P(shape differs) + colour P(colour differs; models with a colour head) + rotation E[d_rot^2]
+  "factor_weight": 1.0,         # distance "factors": one unit of factor mismatch (a region's look or a family's look surely different, a family's count or area off by its largest value) costs this many moves
   # test_time_training (only with --ttt)
   "ttt_play_moves": [250, 1000],  # random moves played in a level before measuring again (0 = the trained model is always measured too)
   "ttt_action_encoder": False,  # also train the action encoder at test time, as the paper does (training/jepa_ttt.py explains why not by default)
@@ -332,6 +338,21 @@ def load_checkpoint(checkpoint: str, device: str):
           "seed": int(config.seed), "train_split": float(config.train_split), "val_split": float(config.val_split),
           "started": datetime.fromtimestamp((folder / "train_config.yaml").stat().st_mtime).isoformat(timespec="seconds"), "train_config": str(folder / "train_config.yaml")}
   return model, info
+
+
+def factor_layout(train_config: str) -> dict:
+  """
+  Where a run's discovered factors sit in its factor heads' outputs (training/lewm.py writes them into train_config.yaml), for
+  ExhaustivePlanner's distance "factors": the looks of every region, the shapes of every object family, their count and area
+  scales, and whether the heads also name the families' shapes (extensions.object_looks). Empty lists for a run without them.
+  """
+  from omegaconf import OmegaConf
+
+  config = OmegaConf.load(train_config)
+  select = lambda key, default: OmegaConf.select(config, key, default=default)
+  return {"sizes": list(select("factors.sizes", [])) if select("extensions.factor_heads", False) else [],
+          "templates": list(select("factors.object_templates", [])) if select("extensions.object_heads", False) else [],
+          "scales": [list(scale) for scale in select("factors.object_scales", [])], "looks": bool(select("extensions.object_looks", False))}
 
 
 @torch.no_grad()
@@ -757,6 +778,37 @@ class ExhaustivePlanner:
   squared latent distance but D^2 of the facts the heads read from both latents: the player's expected cells, the energy,
   the probability that refills left or key shape differ and the expected squared quarter turns between the rotations,
   weighted by fact_weights. The moving changer and everything else outside these facts then cost nothing.
+  With distance "factors" (a run trained with discovered factor / object heads, training/factor_discovery.py) the squared
+  latent distance stays and the mismatch of the discovered factors the heads read from both latents is added, each unit
+  worth factor_weight moves (the median squared distance of one imagined move): per region the probability that its looks
+  differ, per object family how far its count and area differ (normalised by their largest values, at most 1 each; the
+  centre is left to the latent, which keeps positions) and, with object looks, the probability that its shapes differ where
+  the goal has one of its objects. Nothing is named: the planner weighs whatever discovery found, so a factor the latent
+  keeps too small (a turned symbol, a refill taken) still counts, without shaping the latent.
+  With distance "channel" (a run trained with extensions.factor_channel: the source model frozen, the discovered factors in a
+  small latent of their own) the factor latent of the current frame is imagined along every sequence with the channel's
+  predictor, step by step over the state latents the model imagines there, and its squared distance to the goal's factor
+  latent is added, factor_weight moves per unit (the channel is trained so that every counterfactual factor change is at
+  least distance 1 there).
+  With distance "patch" (a run trained with extensions.patch_channel: the source model frozen, model.patch_predictor imagining the 8 x 8
+  grid of its encoder's patch tokens) the current frame's grid is imagined along every sequence, step by step over the state latents the
+  model imagines there, and its squared distance to the goal frame's grid is added, patch_weight moves per median grid distance of one
+  imagined move (patch_weight 0 = the source model's plain latent distance). The patch tokens hold what the CLS token drops (the changers).
+  With patch_tokens "steady" each grid token counts 1 - how often it changes per move in training data (patch_predictor.change_rate): a
+  clock such as the energy bar, different in almost every imagined state from the goal's, then counts little.
+  With distance "dynamics" (factor dynamics fitted on this checkpoint, training/factor_dynamics.py) the discovered factors of
+  the current frame and of the goal are read exactly from their grids, the factor dynamics predict the factors after every
+  move of every sequence from the current factors, the model's latent of the current frame, the latents it imagines and the
+  moves, and the mismatch to the goal's factors (FactorDynamics.mismatch) is added, factor_weight moves per unit.
+  With distance "goal" (a goal distance fitted on this checkpoint, training/goal_distance.py) an imagined state's distance
+  to the goal is the learned number of moves (discounted) between them: the imagined latent with the current frame's exact
+  factors (in imagination they stay as they are: the planner is drawn towards what changes them, a changer, because states
+  next to it are closer to a goal that needs the change) against the goal's latent with its exact factors. "goal+latent"
+  adds it to the squared latent distance, goal_weight imagined moves per discounted move.
+  With distance "projected" (Latent Projection fitted on this checkpoint, training/latent_projection.py; Jang & Ryoo 2026) the
+  squared latent distance only along the projection_k directions the latent dynamics carry forward with the least noise
+  (whitened first if the projection was fitted on whitened latents); projection_k = all directions without whitening is the
+  plain latent distance.
   """
 
   def __init__(self, model, img_size: int, goal_grid, parameters, ranker=None):
@@ -764,6 +816,35 @@ class ExhaustivePlanner:
 
     self.model, self.device, self.cost_on, self.ranker = model, parameters.device, parameters.cost_on, ranker  # ranker: None or {"module", "tau", "lowest", "total"} (main loads it)
     self.distance, self.fact_weights = getattr(parameters, "distance", "latent"), getattr(parameters, "fact_weights", None)  # scripts that build their own parameters may leave them out
+    self.factor_layout, self.factor_weight = getattr(parameters, "factor_layout", None), getattr(parameters, "factor_weight", 1.0)  # distance "factors": factor_layout(train_config) of the run
+    if self.distance == "factors" and not self.factor_layout:
+      raise ValueError("distance 'factors' needs parameters.factor_layout = factor_layout(<the run's train_config>)")
+    if self.distance == "channel" and getattr(model, "factor_encoder", None) is None:
+      raise ValueError("distance 'channel' needs a run trained with extensions.factor_channel")
+    if self.distance == "patch" and getattr(model, "patch_predictor", None) is None:
+      raise ValueError("distance 'patch' needs a run trained with extensions.patch_channel")
+    self.patch_weight = getattr(parameters, "patch_weight", 1.0)  # distance "patch": moves per unit of grid distance, in the median grid distance of one imagined move
+    self.patch_tokens = getattr(parameters, "patch_tokens", "all")  # distance "patch": "all" grid tokens alike, or "steady": each weighted by 1 - how often it changes per move (a clock counts little)
+    self.goal_grid = torch.as_tensor(np.asarray(goal_grid).reshape(1, -1), device=parameters.device)  # distance "channel": its factor latent
+    self.dynamics = getattr(parameters, "factor_dynamics", None)  # distance "dynamics": training/factor_dynamics.py load_factor_dynamics
+    if self.distance == "dynamics":
+      if self.dynamics is None:
+        raise ValueError("distance 'dynamics' needs parameters.factor_dynamics = load_factor_dynamics(<its folder>)")
+      from master_thesis.training.factor_dynamics import factor_state
+
+      _, codes, numbers, shape_counts = factor_state(self.goal_grid.reshape(1, 64, 64), self.dynamics["factors"])
+      self.goal_factors = (codes[0], numbers[0], shape_counts[0])  # the goal's exact factors
+    self.projection = getattr(parameters, "latent_projection", None)  # distance "projected": training/latent_projection.py load_latent_projection
+    if self.distance == "projected" and self.projection is None:
+      raise ValueError("distance 'projected' needs parameters.latent_projection = load_latent_projection(<its folder>)")
+    self.projection_k = getattr(parameters, "projection_k", None) or (self.projection["k"] if self.projection else None)  # the directions kept (default: the one chosen by its gate)
+    self.goal_distance, self.goal_weight = getattr(parameters, "goal_distance", None), getattr(parameters, "goal_weight", 1.0)  # distance "goal" / "goal+latent": training/goal_distance.py load_goal_distance
+    if self.distance in ("goal", "goal+latent"):
+      if self.goal_distance is None:
+        raise ValueError(f"distance {self.distance!r} needs parameters.goal_distance = load_goal_distance(<its folder>)")
+      from master_thesis.training.factor_dynamics import factor_state
+
+      self.goal_state = factor_state(self.goal_grid.reshape(1, 64, 64), self.goal_distance["factors"])[0]  # the goal's exact factor state  [1, state size]
     self.replan_every = min(parameters.replan_every, parameters.horizon)
     self.to_pixels = ArcGridToPixels(img_size)
     self.goal = self.pixels(goal_grid)
@@ -794,6 +875,79 @@ class ExhaustivePlanner:
                     + weights["energy"] * (imagined["energy"].float() - goal["energy"].float()).pow(2) + weights["refill"] * differ("refills_left") + weights["shape"] * differ("key_shape")
                     + (weights["colour"] * differ("key_color") if "key_color" in imagined else 0)  # runs before 17 Nov have no colour head
                     + weights["rotation"] * torch.einsum("...k,kl,l->...", probabilities(imagined, "key_rotation"), turns, probabilities(goal, "key_rotation")))
+      elif self.distance == "factors":  # the latent distance plus the discovered factors' mismatch, read by the heads from every imagined latent and the goal's (class docstring)
+        imagined, goal, layout = self.model.decode_factors(info["predicted_emb"][0, :, 1:]).float(), self.model.decode_factors(info["goal_emb"][0, -1]).float(), self.factor_layout  # [4^horizon, horizon, outputs], [outputs]
+        path = info["predicted_emb"][0]  # [4^horizon, horizon + 1, D]
+        moves = (path[:, 1:] - path[:, :-1]).square().sum(dim=-1).flatten()
+        one_move = moves[moves > 1e-3 * moves.max()].median()  # the squared distance of one imagined move (blocked moves left out)
+        differ = lambda first, second: 1 - (first.softmax(dim=-1) * second.softmax(dim=-1)).sum(dim=-1)  # the probability that two read classes differ
+        mismatch, start = torch.zeros_like(distance), 0
+        for size in layout["sizes"]:  # every region's look
+          mismatch = mismatch + differ(imagined[..., start:start + size], goal[start:start + size])
+          start += size
+        families = len(layout["templates"])
+        numbers, goal_numbers = imagined[..., start:start + 4 * families].unflatten(-1, (families, 4)), goal[start:start + 4 * families].unflatten(-1, (families, 4))
+        mismatch = mismatch + (numbers[..., :2] - goal_numbers[..., :2]).abs().clamp(max=1).sum(dim=(-1, -2))  # count and area: an object taken or added
+        start += 4 * families
+        for index, count in enumerate(layout["templates"] if layout["looks"] else []):  # every family's look, where the goal has one of its objects
+          if count >= 2:
+            has_object = (goal_numbers[index, 0] * layout["scales"][index][0] >= 0.5).float()
+            mismatch = mismatch + has_object * differ(imagined[..., start:start + count], goal[start:start + count])
+          start += count
+        distance = distance + self.factor_weight * one_move * mismatch
+      elif self.distance == "channel":  # the latent distance plus the factor channel's distance to the goal, imagined along every sequence (class docstring)
+        path = info["predicted_emb"][0]  # the current state latent and the imagined ones  [4^horizon, horizon + 1, D]
+        actions = self.model.action_encoder(self.candidates[0])  # [4^horizon, horizon, D]
+        current = self.model.encode_factors(torch.as_tensor(np.asarray(grid).reshape(1, -1), device=self.device))[0].expand(len(path), -1)
+        goal_factors, steps = self.model.encode_factors(self.goal_grid)[0], []
+        for step in range(path.shape[1] - 1):
+          current = self.model.predict_factors(current, path[:, step], actions[:, step])
+          steps.append(current)
+        moves = (path[:, 1:] - path[:, :-1]).square().sum(dim=-1).flatten()
+        one_move = moves[moves > 1e-3 * moves.max()].median()  # the squared distance of one imagined move (blocked moves left out)
+        distance = distance + self.factor_weight * one_move * (torch.stack(steps, dim=1) - goal_factors).square().sum(dim=-1)
+      elif self.distance == "patch":  # the latent distance plus the patch grid's distance to the goal's grid, imagined along every sequence (class docstring)
+        path = info["predicted_emb"][0]  # the current state latent and the imagined ones  [4^horizon, horizon + 1, D]
+        actions = self.model.action_encoder(self.candidates[0])  # [4^horizon, horizon, D]
+        start = self.model.encode_grid(self.pixels(grid)[0])[0].expand(len(path), -1, -1)  # the current frame's grid for every sequence  [4^horizon, 64, 768]
+        goal_grid, current, steps = self.model.encode_grid(self.goal[0])[0], start, []
+        for step in range(path.shape[1] - 1):
+          current = self.model.predict_grid(current, path[:, step], actions[:, step])
+          steps.append(current)
+        imagined = torch.stack(steps, dim=1)  # [4^horizon, horizon, 64, 768]
+        token_weight = 1 - self.model.patch_predictor.change_rate if self.patch_tokens == "steady" else torch.ones_like(self.model.patch_predictor.change_rate)  # [64]
+        grid_distance = ((imagined - goal_grid).square().sum(dim=-1) * token_weight).sum(dim=-1)  # [4^horizon, horizon]
+        moves = (path[:, 1:] - path[:, :-1]).square().sum(dim=-1).flatten()
+        one_move = moves[moves > 1e-3 * moves.max()].median()  # the squared latent distance of one imagined move (blocked moves left out)
+        grid_moves = (torch.cat([start[:, None], imagined], dim=1).diff(dim=1).square().sum(dim=-1) * token_weight).sum(dim=-1).flatten()
+        one_grid_move = grid_moves[grid_moves > 1e-3 * grid_moves.max()].median()  # the squared grid distance of one imagined move
+        distance = distance + self.patch_weight * one_move * grid_distance / one_grid_move.clamp(min=1e-8)
+      elif self.distance == "dynamics":  # the latent distance plus the mismatch of the predicted factors to the goal's exact factors (class docstring)
+        from master_thesis.training.factor_dynamics import factor_state
+
+        path = info["predicted_emb"][0]  # the current state latent and the imagined ones  [4^horizon, horizon + 1, D]
+        current = torch.as_tensor(np.asarray(grid).reshape(1, 64, 64), device=self.device)
+        state, module = factor_state(current, self.dynamics["factors"])[0], self.dynamics["module"]  # [1, state size]
+        outputs = module(state.expand(len(path), -1), path[:, 0], path[:, 1:], self.model.action_encoder(self.candidates[0]),
+                         current.reshape(1, -1).expand(len(path), -1) if module.grid_features else None)  # [4^horizon, horizon, outputs]
+        moves = (path[:, 1:] - path[:, :-1]).square().sum(dim=-1).flatten()
+        one_move = moves[moves > 1e-3 * moves.max()].median()  # the squared distance of one imagined move (blocked moves left out)
+        distance = distance + self.factor_weight * one_move * self.dynamics["module"].mismatch(outputs, *self.goal_factors)
+      elif self.distance in ("goal", "goal+latent"):  # the learned goal distance of every imagined state (class docstring)
+        from master_thesis.training.factor_dynamics import factor_state
+
+        module, path = self.goal_distance["module"], info["predicted_emb"][0]  # [4^horizon, horizon + 1, D]
+        state = factor_state(torch.as_tensor(np.asarray(grid).reshape(1, 64, 64), device=self.device), self.goal_distance["factors"])[0]  # the current frame's factors  [1, state size]
+        imagined = module.embedding(path[:, 1:], state[None].expand(len(path), path.shape[1] - 1, -1))  # [4^horizon, horizon, E]
+        learned = module.distance(imagined, module.embedding(info["goal_emb"][0, -1][None], self.goal_state))  # [4^horizon, horizon]
+        if self.distance == "goal":
+          distance = learned
+        else:
+          moves = (path[:, 1:] - path[:, :-1]).square().sum(dim=-1).flatten()
+          distance = distance + self.goal_weight * moves[moves > 1e-3 * moves.max()].median() * learned  # one discounted move = goal_weight imagined moves
+      elif self.distance == "projected":  # the squared latent distance along the kept directions only (class docstring)
+        difference = (info["predicted_emb"][0, :, 1:] - info["goal_emb"][0, -1]).float() @ self.projection["whiten"]  # [4^horizon, horizon, D]
+        distance = (difference @ self.projection["basis"][:, :self.projection_k]).square().sum(dim=-1)
       cost = distance.min(dim=-1).values if self.cost_on == "path" else distance[:, -1]
       by_end = torch.argsort(distance[:, -1], stable=True)  # equal costs go to the sequence that ends closer to the goal, then to the first one
       order = by_end[torch.argsort(cost[by_end], stable=True)]  # every sequence, cheapest first
