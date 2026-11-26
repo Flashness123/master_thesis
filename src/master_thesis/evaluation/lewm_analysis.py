@@ -796,6 +796,10 @@ class ExhaustivePlanner:
   imagined move (patch_weight 0 = the source model's plain latent distance). The patch tokens hold what the CLS token drops (the changers).
   With patch_tokens "steady" each grid token counts 1 - how often it changes per move in training data (patch_predictor.change_rate): a
   clock such as the energy bar, different in almost every imagined state from the goal's, then counts little.
+  With distance "grid" (B1, a run trained with extensions.grid_predictor: ONE predictor for the state latent and the grid together) the
+  same, but grid and state latent are both imagined by model.grid_predictor (rollout_grid), which replaces the source model's latent
+  rollout: the latent's prediction can look at the grid. patch_weight and patch_tokens work as for "patch"; patch_weight 0 = the
+  imagined latents alone.
   With distance "dynamics" (factor dynamics fitted on this checkpoint, training/factor_dynamics.py) the discovered factors of
   the current frame and of the goal are read exactly from their grids, the factor dynamics predict the factors after every
   move of every sequence from the current factors, the model's latent of the current frame, the latents it imagines and the
@@ -823,6 +827,8 @@ class ExhaustivePlanner:
       raise ValueError("distance 'channel' needs a run trained with extensions.factor_channel")
     if self.distance == "patch" and getattr(model, "patch_predictor", None) is None:
       raise ValueError("distance 'patch' needs a run trained with extensions.patch_channel")
+    if self.distance == "grid" and getattr(model, "grid_predictor", None) is None:
+      raise ValueError("distance 'grid' needs a run trained with extensions.grid_predictor")
     self.patch_weight = getattr(parameters, "patch_weight", 1.0)  # distance "patch": moves per unit of grid distance, in the median grid distance of one imagined move
     self.patch_tokens = getattr(parameters, "patch_tokens", "all")  # distance "patch": "all" grid tokens alike, or "steady": each weighted by 1 - how often it changes per move (a clock counts little)
     self.goal_grid = torch.as_tensor(np.asarray(goal_grid).reshape(1, -1), device=parameters.device)  # distance "channel": its factor latent
@@ -906,16 +912,22 @@ class ExhaustivePlanner:
         moves = (path[:, 1:] - path[:, :-1]).square().sum(dim=-1).flatten()
         one_move = moves[moves > 1e-3 * moves.max()].median()  # the squared distance of one imagined move (blocked moves left out)
         distance = distance + self.factor_weight * one_move * (torch.stack(steps, dim=1) - goal_factors).square().sum(dim=-1)
-      elif self.distance == "patch":  # the latent distance plus the patch grid's distance to the goal's grid, imagined along every sequence (class docstring)
-        path = info["predicted_emb"][0]  # the current state latent and the imagined ones  [4^horizon, horizon + 1, D]
+      elif self.distance in ("patch", "grid"):  # the latent distance plus the grid's distance to the goal's grid, imagined along every sequence (class docstring)
         actions = self.model.action_encoder(self.candidates[0])  # [4^horizon, horizon, D]
-        start = self.model.encode_grid(self.pixels(grid)[0])[0].expand(len(path), -1, -1)  # the current frame's grid for every sequence  [4^horizon, 64, 768]
-        goal_grid, current, steps = self.model.encode_grid(self.goal[0])[0], start, []
-        for step in range(path.shape[1] - 1):
-          current = self.model.predict_grid(current, path[:, step], actions[:, step])
-          steps.append(current)
-        imagined = torch.stack(steps, dim=1)  # [4^horizon, horizon, 64, 768]
-        token_weight = 1 - self.model.patch_predictor.change_rate if self.patch_tokens == "steady" else torch.ones_like(self.model.patch_predictor.change_rate)  # [64]
+        start = self.model.encode_grid(self.pixels(grid)[0])[0].expand(count, -1, -1)  # the current frame's grid for every sequence  [4^horizon, 64, 768]
+        goal_grid = self.model.encode_grid(self.goal[0])[0]
+        if self.distance == "patch":  # Stage A: the grid imagined over the state latents the source model imagined
+          path, current, steps, module = info["predicted_emb"][0], start, [], self.model.patch_predictor  # path: the current state latent and the imagined ones  [4^horizon, horizon + 1, D]
+          for step in range(path.shape[1] - 1):
+            current = self.model.predict_grid(current, path[:, step], actions[:, step])
+            steps.append(current)
+          imagined = torch.stack(steps, dim=1)  # [4^horizon, horizon, 64, 768]
+        else:  # B1: one predictor imagines grid and state latent together (the source model's latent rollout above is replaced)
+          module, latent = self.model.grid_predictor, info["emb"][0, :, -1:]  # the current frame's state latent for every sequence  [4^horizon, 1, D]
+          imagined, latents = self.model.rollout_grid(start[:, None], latent, actions, module.num_frames)  # [4^horizon, horizon, 64, 768], [4^horizon, horizon, D]
+          path = torch.cat([latent, latents], dim=1)
+          distance = (latents - info["goal_emb"][0, -1]).square().sum(dim=-1)  # [4^horizon, horizon]
+        token_weight = 1 - module.change_rate if self.patch_tokens == "steady" else torch.ones_like(module.change_rate)  # [64]
         grid_distance = ((imagined - goal_grid).square().sum(dim=-1) * token_weight).sum(dim=-1)  # [4^horizon, horizon]
         moves = (path[:, 1:] - path[:, :-1]).square().sum(dim=-1).flatten()
         one_move = moves[moves > 1e-3 * moves.max()].median()  # the squared latent distance of one imagined move (blocked moves left out)

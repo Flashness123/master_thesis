@@ -69,15 +69,16 @@ class Attention(nn.Module):
             else nn.Identity()
         )
 
-    def forward(self, x, causal=True):
+    def forward(self, x, causal=True, mask=None):
         """
         x : (B, T, D)
+        mask : optional (T, T) bool, True where a token (row) may attend to another (column); use with causal=False
         """
         x = self.norm(x)
         drop = self.dropout if self.training else 0.0
         qkv = self.to_qkv(x).chunk(3, dim=-1)  # q, k, v: (B, heads, T, dim_head)
         q, k, v = (rearrange(t, "b t (h d) -> b h t d", h=self.heads) for t in qkv)
-        out = F.scaled_dot_product_attention(q, k, v, dropout_p=drop, is_causal=causal)
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, dropout_p=drop, is_causal=causal)
         out = rearrange(out, "b h t d -> b t (h d)")
         return self.to_out(out)
 
@@ -207,11 +208,12 @@ class Embedder(nn.Module):
         return x
 
 class SpatialConditionalBlock(ConditionalBlock):
-    """ConditionalBlock whose attention sees every token (the tokens are places in one frame, not moments in time)"""
+    """ConditionalBlock whose attention sees every token (the tokens are places in one frame, not moments in time), or the tokens a mask
+    allows (GridPredictor: places of the same and earlier frames)"""
 
-    def forward(self, x, c):
+    def forward(self, x, c, mask=None):
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.adaLN_modulation(c).chunk(6, dim=-1)
-        x = x + gate_msa * self.attn(modulate(self.norm1(x), shift_msa, scale_msa), causal=False)
+        x = x + gate_msa * self.attn(modulate(self.norm1(x), shift_msa, scale_msa), causal=False, mask=mask)
         x = x + gate_mlp * self.mlp(modulate(self.norm2(x), shift_mlp, scale_mlp))
         return x
 
@@ -271,6 +273,61 @@ class PatchGridPredictor(nn.Module):
         for block in self.blocks:
             x = block(x, c)
         return grid + self.out(self.norm(x))
+
+
+class GridPredictor(PatchGridPredictor):
+    """
+    B1 (training/lewm.py extensions.grid_predictor): ONE predictor for the state latent and the 8 x 8 grid of the frozen encoder's patch
+    tokens together. In Stage A (PatchGridPredictor) the grid predictor read the source model's imagined latent, but the latent was
+    imagined without the grid: after a step onto a rotator the grid can show the key change, the latent cannot. Here both are tokens of
+    one transformer, so the latent's prediction can attend to the places where the changers are.
+
+    GETS (constructor): as PatchGridPredictor (depth is the number of blocks), plus num_frames -- most frames it attends to (the history
+             size); cond_dim -- size of the state latent and of the action latent; condition_on_latent -- condition every token on its
+             frame's state latent and action latent (True), or on the action latent alone (False, the first B1 run).
+    DOES:    per frame 65 tokens: the 64 grid tokens, read as in PatchGridPredictor (one shared slot layer per stacked patch token,
+             joined, a learned position per place), and one global token (the state latent through a linear layer, with a learned
+             position of its own); every token also gets a learned position of its frame. Each block lets every token attend to all
+             tokens of its own and of earlier frames (causal over frames, all places within a frame), conditioned (AdaLN-zero) on its
+             frame's action latent, with condition_on_latent together with its state latent as in PatchGridPredictor. Why the latent:
+             a move changes only the tiles at and next to the player, so a tile needs to know where the player is; with the action
+             alone it has to find that out by attention, and the first B1 run learned an average over the moves instead (its imagined
+             grid changed alike for all four moves at 10k and 20k). The last frame's tokens give the next frame as changes of its grid
+             and of its latent (zero at the start: "nothing changes"). mean / std / change_rate as in PatchGridPredictor.
+    """
+
+    def __init__(self, *, token_dim=192, layer=6, patches=16, slot_dim=64, width=256, depth=6, heads=8, dim_head=32, mlp_dim=1024, cond_dim=192, num_frames=3,
+                 condition_on_latent=False, dropout=0.0):
+        super().__init__(token_dim=token_dim, layer=layer, patches=patches, slot_dim=slot_dim, width=width, depth=depth, heads=heads, dim_head=dim_head,
+                         mlp_dim=mlp_dim, cond_dim=cond_dim, dropout=dropout)
+        self.num_frames, self.condition_on_latent = num_frames, condition_on_latent
+        if not condition_on_latent:
+          self.condition = nn.Linear(cond_dim, width)  # the action latent alone (the parent's condition layer reads state latent + action latent)
+        self.global_in = nn.Linear(cond_dim, width)
+        self.global_position = nn.Parameter(torch.randn(1, 1, width) * 0.02)
+        self.frame_position = nn.Parameter(torch.randn(1, num_frames, 1, width) * 0.02)
+        self.global_out = nn.Linear(width, cond_dim)
+        nn.init.zeros_(self.global_out.weight)
+        nn.init.zeros_(self.global_out.bias)
+
+    def forward(self, grids, latents, act_emb):
+        """
+        GETS:    grids -- normalised grids [N, T, tokens, 4 * token_dim] of T <= num_frames frames, real or imagined; latents -- the state
+                 latents of the same frames [N, T, cond_dim]; act_emb -- the action latents of the moves taken in them [N, T, cond_dim].
+        RETURNS: the grid [N, tokens, 4 * token_dim] and the state latent [N, cond_dim] after the last frame's move.
+        """
+        frames = grids.shape[1]
+        places = self.join(self.slot(grids.unflatten(-1, (4, self.token_dim))).flatten(-2)) + self.position[:, None]  # [N, T, 64, width]
+        summary = self.global_in(latents)[:, :, None] + self.global_position[:, None]  # [N, T, 1, width]
+        x = (torch.cat([places, summary], dim=2) + self.frame_position[:, :frames]).flatten(1, 2)  # [N, T x 65, width], frame by frame
+        c = self.condition(torch.cat([latents, act_emb], dim=-1) if self.condition_on_latent else act_emb)  # [N, T, width]: per frame its move (and state latent)
+        c = c[:, :, None].expand(-1, -1, self.tokens + 1, -1).flatten(1, 2)  # every token of a frame gets its frame's condition
+        frame = torch.arange(frames, device=x.device).repeat_interleave(self.tokens + 1)
+        mask = frame[None, :] <= frame[:, None]  # [T x 65, T x 65]: a token sees its own frame and the earlier ones
+        for block in self.blocks:
+            x = block(x, c, mask)
+        last = self.norm(x).unflatten(1, (frames, self.tokens + 1))[:, -1]  # the last frame's tokens [N, 65, width]
+        return grids[:, -1] + self.out(last[:, :self.tokens]), latents[:, -1] + self.global_out(last[:, self.tokens])
 
 
 class GridEncoder(nn.Module):

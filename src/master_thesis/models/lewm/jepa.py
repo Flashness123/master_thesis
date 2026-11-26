@@ -30,14 +30,17 @@ class JEPA(nn.Module):
                       (GridEncoder) next to the frozen state latent, and its one-move predictor; the planner adds its distance.
     patch_predictor -- optional (patch channel): PatchGridPredictor, the 8 x 8 grid of the encoder's patch tokens one move ahead, next to
                       the frozen state latent; the planner adds its distance (distance "patch").
+    grid_predictor  -- optional (B1): GridPredictor, ONE predictor for the state latent and that grid together, in place of predictor +
+                      patch_predictor; the planner imagines both with it (distance "grid").
 
   Training uses only encode() + predict()
   Inference uses CEM = rollout()/criterion()/get_cost()
   """
   def __init__(self, encoder, predictor, action_encoder, projector=None, pred_proj=None, action_decoder=None, fact_decoder=None, factor_decoder=None,
-               factor_encoder=None, factor_predictor=None, patch_predictor=None, ):
+               factor_encoder=None, factor_predictor=None, patch_predictor=None, grid_predictor=None, ):
     super().__init__()
     self.patch_predictor = patch_predictor  # patch channel (optional): the grid of patch tokens one move ahead. None = none, so older runs still load.
+    self.grid_predictor = grid_predictor  # B1 (optional): the state latent and the grid of patch tokens one move ahead, by one predictor. None = none.
     self.factor_decoder = factor_decoder  # factor heads (optional): the look of the screen regions and four numbers per object family found by training/factor_discovery.py. None = none.
     self.factor_encoder = factor_encoder  # factor channel (optional): the discovered factors' own small latent, from the grid. None = none, so older runs still load.
     self.factor_predictor = factor_predictor  # factor channel (optional): that latent one move ahead
@@ -153,14 +156,15 @@ class JEPA(nn.Module):
 
   def encode_grid(self, pixels):
     """
-    The patch channel's grid (training/lewm.py extensions.patch_channel): the encoder's patch tokens of patch_predictor.layer, 2 x 2 of them
-    stacked into one grid token and normalised (PatchGridPredictor.stack).
+    The grid of the patch channel (training/lewm.py extensions.patch_channel) or of B1 (extensions.grid_predictor): the encoder's patch
+    tokens of that predictor's layer, 2 x 2 of them stacked into one grid token and normalised (PatchGridPredictor.stack).
 
     GETS:    pixels -- images [N, 3, 224, 224].
     RETURNS: grids [N, 64, 4 * 192].
     """
+    module = self.patch_predictor if self.patch_predictor is not None else self.grid_predictor
     output = self.encoder(pixels.float(), interpolate_pos_encoding=True, output_hidden_states=True)
-    return self.patch_predictor.stack(output.hidden_states[self.patch_predictor.layer][:, 1:])
+    return module.stack(output.hidden_states[module.layer][:, 1:])
 
   def predict_grid(self, grid, emb, act_emb):
     """
@@ -171,6 +175,26 @@ class JEPA(nn.Module):
     RETURNS: the grids after the moves [N, 64, 4 * 192].
     """
     return self.patch_predictor(grid, emb, act_emb)
+
+  def rollout_grid(self, grids, emb, act_emb, history_size: int = 3):
+    """
+    B1: imagine grid and state latent together, autoregressively with grid_predictor (with gradients in training, under no_grad in the
+    planner).
+
+    GETS:    grids        -- the real starting grids [B, T0, 64, 4 * 192] (normalised, encode_grid).
+             emb          -- the state latents of the same frames [B, T0, 192].
+             act_emb      -- action latents [B, T0 + K - 1, 192]: e(a_i) is the action taken in frame i, as in predict_rollout.
+             history_size -- most frames the predictor sees; older ones drop out, as in predict_rollout.
+    DOES:    from the last history_size frames (grids, latents) and their actions predict the next frame's grid and latent, append
+             them, repeat K times.
+    RETURNS: the K imagined grids [B, K, 64, 4 * 192] and latents [B, K, 192].
+    """
+    start = grids.size(1)
+    for _ in range(act_emb.size(1) - start + 1):
+      n = grids.size(1)  # frames so far: real ones, then our own predictions
+      next_grid, next_emb = self.grid_predictor(grids[:, -history_size:], emb[:, -history_size:], act_emb[:, :n][:, -history_size:])
+      grids, emb = torch.cat([grids, next_grid[:, None]], dim=1), torch.cat([emb, next_emb[:, None]], dim=1)
+    return grids[:, start:], emb[:, start:]
 
   def predict_factors(self, factors, emb, act_emb):
     """

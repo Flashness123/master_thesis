@@ -14,7 +14,12 @@ hydra:
     dir: .  # no outputs/<date>/<time>/ folder
 seed: 3072
 checkpoint_every_steps: 10000  # save checkpoints/step<N>.ckpt (full state) + weights_step<N>.pt; null = only the final weights
-resume_from: null  # absolute path to a full checkpoint (checkpoints/step<N>.ckpt) to continue from: weights, optimizer, learning-rate schedule and step (same trainer.max_steps as that run)
+resume_from: null  # absolute path to a full checkpoint (checkpoints/step<N>.ckpt) to continue from: weights, optimizer, learning-rate schedule and step (same schedule length as that run)
+schedule_steps: null  # length of the learning-rate schedule in optimizer steps; null = trainer.max_steps. Longer: the run stops at trainer.max_steps and can be continued (resume_from, larger max_steps) on the same schedule
+plateau_stop:  # stop once a validation metric improves less than min_relative from one validation to the next (training/lewm.py PlateauStop); monitor null = off
+  monitor: null  # e.g. val/loss
+  min_relative: 0.02  # 2% better per validation interval (trainer.val_check_interval) or stop
+  min_steps: 30000  # never before this step
 
 planning:  # evaluate in the real ARC game during training along human solutions (PlanningEvaluation in training/lewm.py): planning/*, waypoints/*, next_state/*; every_steps: null = off
   every_steps: null
@@ -59,6 +64,8 @@ extensions:  # defaults = plain LeWM (one_step_loss only); switch on the additio
   room_floor: false  # with counterfactual frames: each counterfactual latent (of the kinds in loss.room.kinds) must lie at least loss.room.floor moves from its original's (a hinge, pushes only below it), so the latent-distance planner can tell them apart
   factor_channel: false  # with factor / object heads and init_weights: the source model stays frozen and a small factor channel learns next to it (model.factor_encoder on the grid, model.factor_predictor; the heads read the channel's latent, counterfactuals and room_floor act on it; loss.channel); the planner adds its distance (lewm_analysis distance "channel")
   patch_channel: false  # with init_weights: the source model stays frozen and model.patch_predictor learns to imagine the 8 x 8 grid of its encoder's patch tokens (the planner's distance "patch")
+  patch_joint: false  # Stage A from scratch, with rollout_loss: model.patch_predictor trains together with the whole model (no frozen source): it imagines this encoder's grid of patch tokens along the latent predictor's imagined states (patch.joint_gradient: whether the grid loss also shapes the encoder); the planner's distance "patch"
+  grid_predictor: false  # B1, with init_weights and rollout_loss: the source model's encoder stays frozen and ONE predictor (model.grid_predictor) learns to imagine its state latent and the 8 x 8 grid of its patch tokens together (the planner's distance "grid"); its own predictor is not used
   counterfactual_keys: false  # with fact_heads and/or latent_shaping: one frame per window is also shown with another key shape, colour or rotation (key_patches.npz of the facts), the only frames that differ in one key property alone
 
 factors:  # extensions.factor_heads / object_heads
@@ -109,8 +116,10 @@ optimizer:
   weight_decay: 1e-3
 
 
-patch:  # extensions.patch_channel
+patch:  # extensions.patch_channel, grid_predictor and patch_joint
   stats_batches: 8  # training batches whose frames set the grid's per-number mean and spread before training
+  joint_gradient: false  # extensions.patch_joint: the grid loss also trains the encoder (true; with SIGReg per grid position, loss.patch.sigreg_weight) or reads it without a gradient (false)
+  stats_momentum: 0.01  # extensions.patch_joint: per training step the grid's normalisation and per-token change rates move this far towards the batch's (the encoder changes)
 
 loss:
   one_step:  # extensions.one_step_loss
@@ -158,8 +167,12 @@ loss:
                  # far below the engine fact heads' key-shape room (0.24) and the 1 move of the test-time keyonly run that broke navigation
     kinds: [objects]  # which counterfactual frames get the floor: objects (removed or swapped) and / or regions (another look); regions get room from their heads anyway (energy bar ~0.2-0.4)
                       # with extensions.factor_channel the room is measured in the channel's own units (no moves there): floor 1 = every counterfactual change at least distance 1
-  patch:  # extensions.patch_channel
+  patch:  # extensions.patch_channel and patch_joint
     weight: 1.0  # the grid rollout's squared error (per number, normalised tokens), discounted per step as loss.rollout
+    sigreg_weight: 0.09  # extensions.patch_joint with patch.joint_gradient: SIGReg on every grid position (as loss.sigreg.weight)
+  grid:  # extensions.grid_predictor
+    weight: 1.0  # the imagined grids' squared error (per number, normalised tokens), discounted per step and averaged over the real start lengths as loss.rollout
+    global_weight: 1.0  # the imagined state latents' squared error against the frozen encoder's latents of the real frames, the same way
   channel:  # extensions.factor_channel
     weight: 1.0  # squared error of the channel's imagined latents (from 1 real frame along the window's actions, over the frozen model's imagined state latents) against its latents of the real frames, those detached (the heads and the room keep the channel from collapsing)
   facts:  # extensions.fact_heads
