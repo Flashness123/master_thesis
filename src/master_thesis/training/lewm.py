@@ -1,5 +1,6 @@
 #TODO: Make bit process 64 x 64
 #      Do we have to set action_input_dim?
+import copy
 import os
 import json
 import hydra
@@ -769,13 +770,14 @@ def lewm_forward(self, batch, stage, cfg, ):
     discount = cfg.loss.rollout.discount ** torch.arange(num_preds, device=embeddings.device, dtype=torch.float32)
     discount = discount / discount.sum()
     grid_errors, global_errors, first_rollout = {}, {}, None  # real start frames -> MSE of each step [K]
+    grid_only = not self.model.grid_predictor.global_token  # grid only: no state latent in or out, no latent loss
     for real in range(1, context + 1):
-      imagined_grids, imagined_latents = self.model.rollout_grid(grids[:, context - real:context], embeddings[:, context - real:context],
+      imagined_grids, imagined_latents = self.model.rollout_grid(grids[:, context - real:context], None if grid_only else embeddings[:, context - real:context],
                                                                  action_embeddings[:, context - real:context + num_preds - 1], self.model.grid_predictor.num_frames)  # [B, K, 64, 768], [B, K, 192]; history = the frames the grid predictor attends to
       grid_errors[real] = (imagined_grids.float() - grids[:, context:].float()).pow(2).mean(dim=(0, 2, 3))
-      global_errors[real] = (imagined_latents.float() - embeddings[:, context:].float()).pow(2).mean(dim=(0, 2))
+      global_errors[real] = torch.zeros(num_preds, device=grids.device) if grid_only else (imagined_latents.float() - embeddings[:, context:].float()).pow(2).mean(dim=(0, 2))
       if real == 1:
-        first_rollout = (imagined_grids.detach(), imagined_latents.detach())  # the planner's case: one real frame
+        first_rollout = (imagined_grids.detach(), None if grid_only else imagined_latents.detach())  # the planner's case: one real frame
     grid_loss = sum((discount * errors).sum() for errors in grid_errors.values()) / context
     global_loss = sum((discount * errors).sum() for errors in global_errors.values()) / context
     loss = cfg.loss.grid.weight * grid_loss + cfg.loss.grid.global_weight * global_loss
@@ -792,7 +794,8 @@ def lewm_forward(self, batch, stage, cfg, ):
         metrics[f"grid_k{k + 1}"] = token_errors[:, k].mean() / stay[:, k].mean().clamp(min=1e-8)
         if changes[:, k].any():
           metrics[f"grid_changed_k{k + 1}"] = token_errors[:, k][changes[:, k]].mean() / stay[:, k].mean(dim=-1)[changes[:, k]].mean().clamp(min=1e-8)
-        metrics[f"global_k{k + 1}"] = global_errors[1][k] / latent_stay[k].clamp(min=1e-8)
+        if not grid_only:
+          metrics[f"global_k{k + 1}"] = global_errors[1][k] / latent_stay[k].clamp(min=1e-8)
       self.log_dict({f"val/{name}": value for name, value in metrics.items()}, on_step=False, on_epoch=True, sync_dist=True, )
     return {"loss": loss, "grid_loss": grid_loss, "global_loss": global_loss}
 
@@ -898,11 +901,11 @@ def lewm_forward(self, batch, stage, cfg, ):
       module.eval()  # frozen: no dropout, BatchNorm statistics fixed (Lightning puts the whole module back into train mode every epoch)
     with torch.no_grad():
       output = self.model.encode(batch)
-  elif extensions.patch_joint:  # as JEPA.encode, but one pass also returns the patch tokens of the patch predictor's layer (the grid, below)
+  elif extensions.patch_joint:  # as JEPA.encode, but one pass also returns the patch tokens of the grid predictor's layer (the grid, below)
     windows_count, frames = batch["pixels"].shape[:2]
     encoded = self.model.encoder(batch["pixels"].flatten(0, 1).float(), interpolate_pos_encoding=True, output_hidden_states=True)
     output = {"emb": self.model.projector(encoded.last_hidden_state[:, 0]).unflatten(0, (windows_count, frames)), "act_emb": self.model.action_encoder(batch["action"])}
-    patch_tokens = encoded.hidden_states[self.model.patch_predictor.layer][:, 1:]  # [B * T, 256, 192]
+    patch_tokens = encoded.hidden_states[(self.model.grid_predictor if cfg.patch.grid_only else self.model.patch_predictor).layer][:, 1:]  # [B * T, 256, 192]
   else:
     output = self.model.encode(batch)  # JEPA.encode flattens [B,T,...] -> [B*T,...], runs the ViT + projector, reshapes back. Adds "emb" (state latents) and "act_emb" (action latents) to the dict.
   embeddings = output["emb"]  # z0..z(T-1)   [B, T, 192]
@@ -952,32 +955,73 @@ def lewm_forward(self, batch, stage, cfg, ):
     # patch.joint_gradient: false = the grid is read from the encoder without a gradient (the encoder learns only from the losses above, as Stage A's
     # frozen one did); true = the grid loss shapes the encoder too, with SIGReg on every grid position (each one's tokens over the batch an isotropic
     # Gaussian) against tokens made trivially predictable.
-    patch, start, num_preds = self.model.patch_predictor, cfg.loss.rollout.context - 1, cfg.wm.num_preds
+    # patch.grid_only: the grid-only predictor (model.grid_predictor, global_token false: 64 grid tokens per frame, no state latent in or out,
+    # conditioned on the move alone) imagines the grid from the last real frame along the window's actions instead of the patch predictor along the
+    # imagined latents; the state latent and its losses above stay only as the encoder's teacher, the planner plans on the grid alone.
+    patch, start, num_preds = self.model.grid_predictor if cfg.patch.grid_only else self.model.patch_predictor, cfg.loss.rollout.context - 1, cfg.wm.num_preds
     if self.training:
       with torch.no_grad():
         raw = patch.stack(patch_tokens.detach()) * patch.std + patch.mean  # the stacked tokens before normalisation  [B * T, 64, 768]
         momentum = 1.0 if self.global_step == 0 else cfg.patch.stats_momentum  # the first step sets them
         patch.mean.lerp_(raw.mean(dim=(0, 1)).float(), momentum)
         patch.std.lerp_(raw.std(dim=(0, 1)).float().clamp(min=1e-3), momentum)
-    grids = patch.stack(patch_tokens if cfg.patch.joint_gradient else patch_tokens.detach()).unflatten(0, embeddings.shape[:2])  # [B, T, 64, 768]
+    # With joint_gradient the grid losses reach the encoder, scaled by patch.encoder_gradient_scale (the forward values stay); patch.target says where
+    # the targets come from: online (this pass, with its gradient), detached (this pass, stop-gradient), ema (a slowly following encoder copy, kept
+    # outside the module's state: not saved, a resumed run restarts it as a copy of the encoder)
+    scale = float(cfg.patch.encoder_gradient_scale) if cfg.patch.joint_gradient else 0.0
+    tokens = patch_tokens if scale == 1 else patch_tokens.detach() if scale == 0 else patch_tokens.detach() + scale * (patch_tokens - patch_tokens.detach())
+    grids = patch.stack(tokens).unflatten(0, embeddings.shape[:2])  # [B, T, 64, 768]
     if self.training:
       with torch.no_grad():
         patch.change_rate.lerp_(((grids[:, 1:] - grids[:, :-1]).float().square().mean(dim=-1) > 1e-2).float().mean(dim=(0, 1)), cfg.patch.stats_momentum)
-    states = torch.cat([embeddings[:, start:start + 1], rollout_from_one[:, :-1]], dim=1).detach()  # the latent each imagined move starts from  [B, K, 192]
-    current, steps = grids[:, start], []
-    for step in range(num_preds):
-      current = self.model.predict_grid(current, states[:, step], action_embeddings[:, start + step].detach())
-      steps.append(current)
-    imagined_grids, grid_targets = torch.stack(steps, dim=1), grids[:, start + 1:start + 1 + num_preds]  # [B, K, 64, 768]
+    if cfg.patch.joint_gradient and cfg.patch.target == "ema":
+      target_encoder = self.__dict__.get("grid_target_encoder")
+      if target_encoder is None:
+        target_encoder = copy.deepcopy(self.model.encoder).requires_grad_(False).eval()
+        self.__dict__["grid_target_encoder"] = target_encoder
+      elif self.training:  # follows the encoder after every optimizer step
+        with torch.no_grad():
+          for target_parameter, parameter in zip(target_encoder.parameters(), self.model.encoder.parameters()):
+            target_parameter.lerp_(parameter, 1 - cfg.patch.ema_momentum)
+      with torch.no_grad():
+        target_tokens = target_encoder(batch["pixels"].flatten(0, 1).float(), interpolate_pos_encoding=True, output_hidden_states=True).hidden_states[patch.layer][:, 1:]
+      target_grids = patch.stack(target_tokens).unflatten(0, embeddings.shape[:2])  # [B, T, 64, 768]
+    elif cfg.patch.joint_gradient and cfg.patch.target == "detached":
+      target_grids = grids.detach()
+    else:  # online, or the grid read without a gradient (joint_gradient false)
+      target_grids = grids
+    if cfg.patch.grid_only:  # the grid alone, from the last real frame: no latent in or out
+      imagined_grids, _ = self.model.rollout_grid(grids[:, start:start + 1], None, action_embeddings[:, start:start + num_preds].detach(), patch.num_frames)  # [B, K, 64, 768]
+    else:
+      states = torch.cat([embeddings[:, start:start + 1], rollout_from_one[:, :-1]], dim=1).detach()  # the latent each imagined move starts from  [B, K, 192]
+      current, steps = grids[:, start], []
+      for step in range(num_preds):
+        current = self.model.predict_grid(current, states[:, step], action_embeddings[:, start + step].detach())
+        steps.append(current)
+      imagined_grids = torch.stack(steps, dim=1)  # [B, K, 64, 768]
+    grid_targets = target_grids[:, start + 1:start + 1 + num_preds]  # [B, K, 64, 768]
     patch_errors = (imagined_grids.float() - grid_targets.float()).pow(2).mean(dim=(0, 2, 3))  # [K]
     discount = cfg.loss.rollout.discount ** torch.arange(num_preds, device=embeddings.device, dtype=torch.float32)
     terms["patch_loss"] = (cfg.loss.patch.weight, (discount / discount.sum() * patch_errors).sum())
     if cfg.patch.joint_gradient:
       terms["patch_sigreg_loss"] = (cfg.loss.patch.sigreg_weight, self.sigreg(grids[:, start].transpose(0, 1)))  # per grid position over the batch: [64, B, 768], the last real frame of every window
+    if cfg.loss.patch.inverse_weight > 0:  # the grid's change has to name the move (model.grid_inverse); labels as Delta-JEPA's: the 7-way action, blocked moves left out
+      inverse_logits = self.model.grid_inverse(grids[:, :-1], grids[:, 1:])  # [B, T-1, 7]
+      one_hot = batch["action"][:, :-1, :7]
+      inverse_targets = one_hot.argmax(dim=-1).masked_fill(one_hot.sum(dim=-1) == 0, -1)
+      inverse_targets = inverse_targets.masked_fill((batch["grid"][:, 1:] != batch["grid"][:, :-1]).sum(dim=-1) <= cfg.loss.action.min_changed_cells, -1)
+      usable = inverse_targets >= 0
+      terms["grid_inverse_loss"] = (cfg.loss.patch.inverse_weight, F.cross_entropy(inverse_logits.flatten(0, 1).float(), inverse_targets.flatten(), ignore_index=-1) if usable.any() else inverse_logits.sum() * 0)
+      if not self.training and usable.any():
+        self.log("val/grid_inverse_accuracy", (inverse_logits.argmax(dim=-1) == inverse_targets)[usable].float().mean(), on_step=False, on_epoch=True, sync_dist=True)
     if not self.training:  # per step the error relative to "nothing changes" (copying the last real frame's grid), over all tokens and the tokens that change
-      stay = (grid_targets.float() - grids[:, start:start + 1].float()).pow(2)  # [B, K, 64, 768]
+      stay = (grid_targets.float() - target_grids[:, start:start + 1].float()).pow(2)  # [B, K, 64, 768]
       changes = stay.mean(dim=-1) > 1e-2
       token_errors = (imagined_grids.float() - grid_targets.float()).pow(2).mean(dim=-1)  # [B, K, 64]
+      # collapse detector: how much of the grid still changes within a window (share of tokens and mean squared change, normalised units); a grid
+      # made static to be trivially predictable shows here first
+      self.log("val/grid_change_share", changes.float().mean(), on_step=False, on_epoch=True, sync_dist=True)
+      self.log("val/grid_change_size", stay.mean(), on_step=False, on_epoch=True, sync_dist=True)
       for k in range(num_preds):
         self.log(f"val/patch_k{k + 1}", patch_errors[k] / stay[:, k].mean().clamp(min=1e-8), on_step=False, on_epoch=True, sync_dist=True)
         if changes[:, k].any():
@@ -1605,6 +1649,11 @@ def main(cfg: DictConfig) -> None:
   if not cfg.extensions.delta_jepa:  # the action decoder only exists for Delta-JEPA; dropping it keeps model_config.json (used by planning and PPO) true to the trained model
     with open_dict(cfg):
       cfg.model.pop("action_decoder", None)
+  if not (cfg.extensions.patch_joint and cfg.loss.patch.inverse_weight > 0):  # the grid's inverse-dynamics head only exists with its loss
+    with open_dict(cfg):
+      cfg.model.pop("grid_inverse", None)
+  if cfg.extensions.patch_joint and cfg.patch.joint_gradient and cfg.patch.target not in ("online", "detached", "ema"):
+    raise ValueError(f"patch.target {cfg.patch.target}: online, detached or ema")
   if not cfg.extensions.fact_heads:  # the same for the fact heads
     with open_dict(cfg):
       cfg.model.pop("fact_decoder", None)
@@ -1681,10 +1730,14 @@ def main(cfg: DictConfig) -> None:
   else:
     if cfg.extensions.patch_joint and not cfg.extensions.rollout_loss:
       raise ValueError("extensions.patch_joint imagines the grid along the rollout loss's imagined states: switch on extensions.rollout_loss")
+    grid_joint = cfg.extensions.patch_joint and cfg.patch.grid_only  # patch_joint with the grid-only predictor instead of the patch predictor
+    if grid_joint and (cfg.model.grid_predictor.global_token or cfg.model.grid_predictor.condition_on_latent):
+      raise ValueError("patch.grid_only needs the grid-only predictor: model.grid_predictor.global_token=false condition_on_latent=false")
     with open_dict(cfg):
-      if not cfg.extensions.patch_joint:  # patch_joint: the patch predictor trains with the whole model from scratch
+      if not cfg.extensions.patch_joint or grid_joint:  # patch_joint: the patch predictor (or with patch.grid_only the grid-only predictor) trains with the whole model from scratch
         cfg.model.pop("patch_predictor", None)
-      cfg.model.pop("grid_predictor", None)
+      if not grid_joint:
+        cfg.model.pop("grid_predictor", None)
   if cfg.extensions.factor_channel:  # the factor channel next to the frozen source model: the heads read the channel's latent
     if not (cfg.extensions.factor_heads or cfg.extensions.object_heads) or not cfg.get("init_weights"):
       raise ValueError("extensions.factor_channel needs factor / object heads and init_weights (the source model it stays next to, frozen)")

@@ -86,6 +86,14 @@ grid_predictor:  # B1: ONE predictor for the state latent and the 8 x 8 grid of 
   cond_dim: ${embed_dim}
   num_frames: ${wm.history_size}  # the frames it attends to, as the latent predictor
   condition_on_latent: true  # every token conditioned on its frame's state latent + action (false = action alone, the first B1 run: its grid ignored the move)
+  global_token: true  # false = grid only: 64 grid tokens per frame, no state latent in or out, conditioned on the move alone (needs condition_on_latent false)
+  local_mixing: false  # each grid token adds a depthwise 3 x 3 convolution of its neighbours before every block (zero at the start)
+
+grid_inverse:  # names the move between two consecutive grids (anti-collapse anchor when the grid loss trains the encoder); built only with extensions.patch_joint and loss.patch.inverse_weight > 0
+  _target_: master_thesis.models.lewm.GridInverseDynamics
+  grid_dim: 768  # 4 x embed_dim: 2 x 2 patch tokens stacked per grid token
+  hidden: 256
+  actions: 7  # ACTION1..ACTION7
 
 projector:
   _target_: master_thesis.models.lewm.MLP

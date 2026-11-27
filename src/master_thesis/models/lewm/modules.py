@@ -292,42 +292,85 @@ class GridPredictor(PatchGridPredictor):
              frame's action latent, with condition_on_latent together with its state latent as in PatchGridPredictor. Why the latent:
              a move changes only the tiles at and next to the player, so a tile needs to know where the player is; with the action
              alone it has to find that out by attention, and the first B1 run learned an average over the moves instead (its imagined
-             grid changed alike for all four moves at 10k and 20k). The last frame's tokens give the next frame as changes of its grid
-             and of its latent (zero at the start: "nothing changes"). mean / std / change_rate as in PatchGridPredictor.
+             grid changed alike for all four moves at 10k and 20k; the ladder later showed the cause was the latent loss swamping the
+             shared network, not the conditioning). The last frame's tokens give the next frame as changes of its grid and of its
+             latent (zero at the start: "nothing changes"). mean / std / change_rate as in PatchGridPredictor.
+             global_token False (grid only): no global token and no state latent anywhere, per frame only the 64 grid tokens, conditioned
+             on the move alone; the state is the grid (the latent is passed and returned as None). local_mixing: before every block each
+             grid token adds a depthwise 3 x 3 convolution of its 8 neighbours' tokens (zero at the start), so a token sees directly what
+             lies next to it (a move takes the player into a neighbouring tile); attention still reaches every token for far effects.
     """
 
     def __init__(self, *, token_dim=192, layer=6, patches=16, slot_dim=64, width=256, depth=6, heads=8, dim_head=32, mlp_dim=1024, cond_dim=192, num_frames=3,
-                 condition_on_latent=False, dropout=0.0):
+                 condition_on_latent=False, global_token=True, local_mixing=False, dropout=0.0):
         super().__init__(token_dim=token_dim, layer=layer, patches=patches, slot_dim=slot_dim, width=width, depth=depth, heads=heads, dim_head=dim_head,
                          mlp_dim=mlp_dim, cond_dim=cond_dim, dropout=dropout)
-        self.num_frames, self.condition_on_latent = num_frames, condition_on_latent
+        if condition_on_latent and not global_token:
+          raise ValueError("GridPredictor: condition_on_latent needs the global token (grid only has no state latent)")
+        self.num_frames, self.condition_on_latent, self.global_token, self.local_mixing = num_frames, condition_on_latent, global_token, local_mixing
+        self.per_frame = self.tokens + int(global_token)  # tokens per frame: 64 (+ 1 global)
         if not condition_on_latent:
           self.condition = nn.Linear(cond_dim, width)  # the action latent alone (the parent's condition layer reads state latent + action latent)
-        self.global_in = nn.Linear(cond_dim, width)
-        self.global_position = nn.Parameter(torch.randn(1, 1, width) * 0.02)
+        if global_token:
+          self.global_in = nn.Linear(cond_dim, width)
+          self.global_position = nn.Parameter(torch.randn(1, 1, width) * 0.02)
+          self.global_out = nn.Linear(width, cond_dim)
+          nn.init.zeros_(self.global_out.weight)
+          nn.init.zeros_(self.global_out.bias)
         self.frame_position = nn.Parameter(torch.randn(1, num_frames, 1, width) * 0.02)
-        self.global_out = nn.Linear(width, cond_dim)
-        nn.init.zeros_(self.global_out.weight)
-        nn.init.zeros_(self.global_out.bias)
+        if local_mixing:
+          self.mixers = nn.ModuleList([nn.Conv2d(width, width, 3, padding=1, groups=width) for _ in range(depth)])  # depthwise 3 x 3 over the token grid
+          for mixer in self.mixers:
+            nn.init.zeros_(mixer.weight)
+            nn.init.zeros_(mixer.bias)
 
     def forward(self, grids, latents, act_emb):
         """
         GETS:    grids -- normalised grids [N, T, tokens, 4 * token_dim] of T <= num_frames frames, real or imagined; latents -- the state
-                 latents of the same frames [N, T, cond_dim]; act_emb -- the action latents of the moves taken in them [N, T, cond_dim].
-        RETURNS: the grid [N, tokens, 4 * token_dim] and the state latent [N, cond_dim] after the last frame's move.
+                 latents of the same frames [N, T, cond_dim] (None for grid only); act_emb -- the action latents of the moves taken in them
+                 [N, T, cond_dim].
+        RETURNS: the grid [N, tokens, 4 * token_dim] and the state latent [N, cond_dim] after the last frame's move (None for grid only).
         """
-        frames = grids.shape[1]
-        places = self.join(self.slot(grids.unflatten(-1, (4, self.token_dim))).flatten(-2)) + self.position[:, None]  # [N, T, 64, width]
-        summary = self.global_in(latents)[:, :, None] + self.global_position[:, None]  # [N, T, 1, width]
-        x = (torch.cat([places, summary], dim=2) + self.frame_position[:, :frames]).flatten(1, 2)  # [N, T x 65, width], frame by frame
+        count, frames = grids.shape[:2]
+        x = self.join(self.slot(grids.unflatten(-1, (4, self.token_dim))).flatten(-2)) + self.position[:, None]  # [N, T, 64, width]
+        if self.global_token:
+            x = torch.cat([x, self.global_in(latents)[:, :, None] + self.global_position[:, None]], dim=2)  # [N, T, 65, width]
+        x = (x + self.frame_position[:, :frames]).flatten(1, 2)  # [N, T x per_frame, width], frame by frame
         c = self.condition(torch.cat([latents, act_emb], dim=-1) if self.condition_on_latent else act_emb)  # [N, T, width]: per frame its move (and state latent)
-        c = c[:, :, None].expand(-1, -1, self.tokens + 1, -1).flatten(1, 2)  # every token of a frame gets its frame's condition
-        frame = torch.arange(frames, device=x.device).repeat_interleave(self.tokens + 1)
-        mask = frame[None, :] <= frame[:, None]  # [T x 65, T x 65]: a token sees its own frame and the earlier ones
-        for block in self.blocks:
+        c = c[:, :, None].expand(-1, -1, self.per_frame, -1).flatten(1, 2)  # every token of a frame gets its frame's condition
+        frame = torch.arange(frames, device=x.device).repeat_interleave(self.per_frame)
+        mask = frame[None, :] <= frame[:, None]  # a token sees its own frame and the earlier ones
+        side = self.patches // 2
+        for number, block in enumerate(self.blocks):
+            if self.local_mixing:  # each grid token adds what its 8 neighbours hold (the global token is left out)
+                tokens = x.unflatten(1, (frames, self.per_frame))
+                places = tokens[:, :, :self.tokens].reshape(count * frames, side, side, -1).permute(0, 3, 1, 2)  # [N x T, width, 8, 8]
+                mixed = self.mixers[number](places).permute(0, 2, 3, 1).reshape(count, frames, self.tokens, -1)
+                x = torch.cat([tokens[:, :, :self.tokens] + mixed, tokens[:, :, self.tokens:]], dim=2).flatten(1, 2)
             x = block(x, c, mask)
-        last = self.norm(x).unflatten(1, (frames, self.tokens + 1))[:, -1]  # the last frame's tokens [N, 65, width]
-        return grids[:, -1] + self.out(last[:, :self.tokens]), latents[:, -1] + self.global_out(last[:, self.tokens])
+        last = self.norm(x).unflatten(1, (frames, self.per_frame))[:, -1]  # the last frame's tokens [N, per_frame, width]
+        next_grid = grids[:, -1] + self.out(last[:, :self.tokens])
+        return next_grid, (latents[:, -1] + self.global_out(last[:, self.tokens]) if self.global_token else None)
+
+
+class GridInverseDynamics(nn.Module):
+    """
+    GETS (constructor): grid_dim -- numbers per grid token (4 x 192: 2 x 2 patch tokens stacked); hidden -- width; actions -- classes (7).
+    DOES:    names the move between two grids: per grid token an MLP on its content and its change [grid_t, grid_t+1 - grid_t], pooled over the 64
+             tokens by max and mean (a move changes few places; the max finds them). Trained together with a grid loss that reaches the
+             encoder (training/lewm.py loss.patch.inverse_weight), it makes the grid's change show which move was made, so the encoder
+             cannot make the grid static to make it trivially predictable (LeWAM, arXiv 2610.12818: action supervision as anti-collapse anchor).
+    RETURNS: (forward) action logits [..., actions] for grids before and after [..., 64, grid_dim].
+    """
+
+    def __init__(self, *, grid_dim=768, hidden=256, actions=7):
+        super().__init__()
+        self.tokens = nn.Sequential(nn.Linear(2 * grid_dim, hidden), nn.GELU(), nn.Linear(hidden, hidden))
+        self.out = nn.Sequential(nn.LayerNorm(2 * hidden), nn.Linear(2 * hidden, actions))
+
+    def forward(self, grid, next_grid):
+        hidden = self.tokens(torch.cat([grid, next_grid - grid], dim=-1))  # [..., 64, hidden]
+        return self.out(torch.cat([hidden.max(dim=-2).values, hidden.mean(dim=-2)], dim=-1))
 
 
 class GridEncoder(nn.Module):

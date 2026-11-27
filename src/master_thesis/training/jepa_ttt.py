@@ -61,13 +61,15 @@ def prediction_objective(train_config) -> dict:
   config = OmegaConf.load(train_config)
   select = lambda key, default: OmegaConf.select(config, key, default=default)
   rollout = bool(select("extensions.rollout_loss", False))
+  grid_joint = bool(select("extensions.patch_joint", False)) and bool(select("patch.grid_only", False))  # trained from scratch with the grid-only predictor: adapted as a grid-only run
   return {"history_size": int(config.wm.history_size),
           "one_step": float(select("loss.one_step.weight", 1.0)) if bool(select("extensions.one_step_loss", True)) else None,
           "rollout": {"weight": float(config.loss.rollout.weight), "context": int(select("loss.rollout.context", 1)), "num_preds": int(config.wm.num_preds),
                       "discount": float(config.loss.rollout.discount)} if rollout else None,
           "num_preds": int(config.wm.num_preds), "discount": float(select("loss.rollout.discount", 0.95)),
-          "patch": {"weight": float(select("loss.patch.weight", 1.0))} if bool(select("extensions.patch_channel", False)) or bool(select("extensions.patch_joint", False)) else None,
-          "grid": {"weight": float(select("loss.grid.weight", 1.0)), "global_weight": float(select("loss.grid.global_weight", 1.0))} if bool(select("extensions.grid_predictor", False)) else None}
+          "patch": {"weight": float(select("loss.patch.weight", 1.0))} if (bool(select("extensions.patch_channel", False)) or bool(select("extensions.patch_joint", False))) and not grid_joint else None,
+          "grid": {"weight": float(select("loss.grid.weight", 1.0)), "global_weight": float(select("loss.grid.global_weight", 1.0))} if bool(select("extensions.grid_predictor", False))
+                  else {"weight": float(select("loss.patch.weight", 1.0)), "global_weight": 0.0} if grid_joint else None}
 
 
 class TestTimeTrainer:
@@ -188,10 +190,12 @@ class TestTimeTrainer:
         loss = loss + self.objective["patch"]["weight"] * (weights * (torch.stack(steps, dim=1) - grids[:, 1:num_preds + 1]).pow(2).mean(dim=(0, 2, 3))).sum()
       else:  # B1: grid and state latent together, from 1 .. context real frames
         context, grid_loss, global_loss = self.objective["rollout"]["context"], 0.0, 0.0
+        grid_only = not self.model.grid_predictor.global_token  # grid only: no state latent in or out
         for real in range(1, context + 1):
-          imagined_grids, imagined_latents = self.model.rollout_grid(grids[:, context - real:context], latents[:, context - real:context], actions[:, context - real:context + num_preds - 1], self.model.grid_predictor.num_frames)
+          imagined_grids, imagined_latents = self.model.rollout_grid(grids[:, context - real:context], None if grid_only else latents[:, context - real:context], actions[:, context - real:context + num_preds - 1], self.model.grid_predictor.num_frames)
           grid_loss = grid_loss + (weights * (imagined_grids - grids[:, context:context + num_preds]).pow(2).mean(dim=(0, 2, 3))).sum()
-          global_loss = global_loss + (weights * (imagined_latents - latents[:, context:context + num_preds]).pow(2).mean(dim=(0, 2))).sum()
+          if not grid_only:
+            global_loss = global_loss + (weights * (imagined_latents - latents[:, context:context + num_preds]).pow(2).mean(dim=(0, 2))).sum()
         loss = loss + (self.objective["grid"]["weight"] * grid_loss + self.objective["grid"]["global_weight"] * global_loss) / context
     self.optimizer.zero_grad(set_to_none=True)
     loss.backward()

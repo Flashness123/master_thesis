@@ -37,8 +37,9 @@ class JEPA(nn.Module):
   Inference uses CEM = rollout()/criterion()/get_cost()
   """
   def __init__(self, encoder, predictor, action_encoder, projector=None, pred_proj=None, action_decoder=None, fact_decoder=None, factor_decoder=None,
-               factor_encoder=None, factor_predictor=None, patch_predictor=None, grid_predictor=None, ):
+               factor_encoder=None, factor_predictor=None, patch_predictor=None, grid_predictor=None, grid_inverse=None, ):
     super().__init__()
+    self.grid_inverse = grid_inverse  # (optional) names the move between two grids, the grid gradient's anti-collapse anchor (training/lewm.py loss.patch.inverse_weight). None = none.
     self.patch_predictor = patch_predictor  # patch channel (optional): the grid of patch tokens one move ahead. None = none, so older runs still load.
     self.grid_predictor = grid_predictor  # B1 (optional): the state latent and the grid of patch tokens one move ahead, by one predictor. None = none.
     self.factor_decoder = factor_decoder  # factor heads (optional): the look of the screen regions and four numbers per object family found by training/factor_discovery.py. None = none.
@@ -182,19 +183,20 @@ class JEPA(nn.Module):
     planner).
 
     GETS:    grids        -- the real starting grids [B, T0, 64, 4 * 192] (normalised, encode_grid).
-             emb          -- the state latents of the same frames [B, T0, 192].
+             emb          -- the state latents of the same frames [B, T0, 192] (None for a grid-only predictor: global_token False).
              act_emb      -- action latents [B, T0 + K - 1, 192]: e(a_i) is the action taken in frame i, as in predict_rollout.
              history_size -- most frames the predictor sees; older ones drop out, as in predict_rollout.
     DOES:    from the last history_size frames (grids, latents) and their actions predict the next frame's grid and latent, append
              them, repeat K times.
-    RETURNS: the K imagined grids [B, K, 64, 4 * 192] and latents [B, K, 192].
+    RETURNS: the K imagined grids [B, K, 64, 4 * 192] and latents [B, K, 192] (None for grid only).
     """
     start = grids.size(1)
     for _ in range(act_emb.size(1) - start + 1):
       n = grids.size(1)  # frames so far: real ones, then our own predictions
-      next_grid, next_emb = self.grid_predictor(grids[:, -history_size:], emb[:, -history_size:], act_emb[:, :n][:, -history_size:])
-      grids, emb = torch.cat([grids, next_grid[:, None]], dim=1), torch.cat([emb, next_emb[:, None]], dim=1)
-    return grids[:, start:], emb[:, start:]
+      next_grid, next_emb = self.grid_predictor(grids[:, -history_size:], None if emb is None else emb[:, -history_size:], act_emb[:, :n][:, -history_size:])
+      grids = torch.cat([grids, next_grid[:, None]], dim=1)
+      emb = None if emb is None else torch.cat([emb, next_emb[:, None]], dim=1)
+    return grids[:, start:], (None if emb is None else emb[:, start:])
 
   def predict_factors(self, factors, emb, act_emb):
     """

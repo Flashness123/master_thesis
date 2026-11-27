@@ -758,6 +758,54 @@ class CemPlanner:
     return self.queue.pop(0)
 
 
+@torch.no_grad()
+def fit_grid_whitening(model, img_size: int, device: str, game_id: str = "ls20-syn1000", levels=None, moves: int = 100, rank: int = 64, strength: float = 0.1, seed: int = 0) -> dict:
+  """
+  GETS:    model -- a run with a grid (patch_predictor or grid_predictor); img_size; device; game_id; levels -- levels to play (default: 20
+           random syn levels the models train on, never the real 1-7 or the held-out 57, 107, ...); moves -- random moves per level;
+           rank -- change directions kept per token; strength -- lambda as a share of the mean per-number change variance.
+  DOES:    the agent's own random play (uniform moves 1-4 from each level's start, RESET at game over; no engine facts), every frame encoded
+           to the model's grid; per grid token the second moment S_t of its change over all moves (events are rare, so S_t is what ordinary
+           moves do); lambda = strength x mean over tokens of trace(S_t) / 768; S_t's top `rank` eigenpairs (s, u).
+  RETURNS: {"basis": [64, 768, rank], "shrink": s / (s + lambda) [64, rank], "lambda", "transitions"}: ExhaustivePlanner's patch_tokens
+           "whitened" measures each token's difference as |delta|^2 - sum_k shrink_k (u_k . delta)^2 (= lambda x delta^T (S_t + lambda I)^-1 delta
+           with the directions beyond `rank` taken as never changing).
+  """
+  from arcengine import GameAction, GameState
+
+  from master_thesis.environments.arc_collection import reset_at_level
+  from master_thesis.environments.arc_levelgen import make_game
+  from master_thesis.training.lewm import ArcGridToPixels
+
+  rng = np.random.default_rng(seed)
+  if levels is None:
+    levels = [int(level) for level in rng.choice([level for level in range(8, 1008) if level % 50 != 7], size=20, replace=False)]
+  env, to_pixels = make_game(game_id), ArcGridToPixels(img_size)
+  grid_of = lambda observation: np.asarray(observation.frame[-1], dtype=np.uint8).reshape(-1)
+  befores, afters = [], []
+  for level in levels:
+    observation = reset_at_level(env, level)
+    baseline, grid = observation.levels_completed, grid_of(observation)
+    for _ in range(moves):
+      observation = env.step(GameAction.from_id(int(rng.integers(1, 5))))
+      if observation.levels_completed > baseline or observation.state == GameState.WIN:  # the game moved on: not a move within the level
+        observation = reset_at_level(env, level)
+        baseline, grid = observation.levels_completed, grid_of(observation)
+        continue
+      befores.append(grid)
+      afters.append(grid := grid_of(observation))
+      if observation.state == GameState.GAME_OVER:
+        observation = env.step(GameAction.RESET)
+        grid = grid_of(observation)
+  encode = lambda grids: torch.cat([model.encode_grid(to_pixels(torch.as_tensor(np.stack(grids[start:start + 64]), device=device))).float() for start in range(0, len(grids), 64)])
+  delta = encode(afters) - encode(befores)  # [N, 64, 768]
+  second = torch.einsum("ntd,nte->tde", delta, delta) / len(delta)  # [64, 768, 768]
+  strength_lambda = strength * float(torch.diagonal(second, dim1=-2, dim2=-1).sum(dim=-1).mean()) / second.shape[-1]
+  values, vectors = torch.linalg.eigh(second)  # ascending
+  values, vectors = values[:, -rank:].clamp(min=0), vectors[:, :, -rank:]
+  return {"basis": vectors.contiguous(), "shrink": values / (values + strength_lambda), "lambda": strength_lambda, "transitions": len(delta)}
+
+
 class ExhaustivePlanner:
   """
   Plan like CemPlanner, but try every action sequence instead of sampling some: with 4 moves and a horizon of 5 there
@@ -795,11 +843,16 @@ class ExhaustivePlanner:
   model imagines there, and its squared distance to the goal frame's grid is added, patch_weight moves per median grid distance of one
   imagined move (patch_weight 0 = the source model's plain latent distance). The patch tokens hold what the CLS token drops (the changers).
   With patch_tokens "steady" each grid token counts 1 - how often it changes per move in training data (patch_predictor.change_rate): a
-  clock such as the energy bar, different in almost every imagined state from the goal's, then counts little.
+  clock such as the energy bar, different in almost every imagined state from the goal's, then counts little. With patch_tokens
+  "whitened" (parameters.grid_whitening = fit_grid_whitening(...)) every token's difference is measured against how that token
+  changes under ordinary moves of the agent's own play: delta^T (S_t + lambda I)^-1 delta per token, S_t the second moment of its changes;
+  directions that change with every move (a player's place broadcast into all tokens) count little, rare changes (a key look, a refill) a
+  lot. "steady" weights whole tokens by how often they change, "whitened" directions within each token by how much.
   With distance "grid" (B1, a run trained with extensions.grid_predictor: ONE predictor for the state latent and the grid together) the
   same, but grid and state latent are both imagined by model.grid_predictor (rollout_grid), which replaces the source model's latent
   rollout: the latent's prediction can look at the grid. patch_weight and patch_tokens work as for "patch"; patch_weight 0 = the
-  imagined latents alone.
+  imagined latents alone. A grid-only predictor (grid_predictor.global_token False) has no latent: the distance is the grid distance
+  alone, in imagined grid moves.
   With distance "dynamics" (factor dynamics fitted on this checkpoint, training/factor_dynamics.py) the discovered factors of
   the current frame and of the goal are read exactly from their grids, the factor dynamics predict the factors after every
   move of every sequence from the current factors, the model's latent of the current frame, the latents it imagines and the
@@ -831,6 +884,9 @@ class ExhaustivePlanner:
       raise ValueError("distance 'grid' needs a run trained with extensions.grid_predictor")
     self.patch_weight = getattr(parameters, "patch_weight", 1.0)  # distance "patch": moves per unit of grid distance, in the median grid distance of one imagined move
     self.patch_tokens = getattr(parameters, "patch_tokens", "all")  # distance "patch": "all" grid tokens alike, or "steady": each weighted by 1 - how often it changes per move (a clock counts little)
+    self.whitening = getattr(parameters, "grid_whitening", None)  # patch_tokens "whitened": fit_grid_whitening(...) of this model
+    if self.patch_tokens == "whitened" and self.whitening is None:
+      raise ValueError("patch_tokens 'whitened' needs parameters.grid_whitening = fit_grid_whitening(<this model>, ...)")
     self.goal_grid = torch.as_tensor(np.asarray(goal_grid).reshape(1, -1), device=parameters.device)  # distance "channel": its factor latent
     self.dynamics = getattr(parameters, "factor_dynamics", None)  # distance "dynamics": training/factor_dynamics.py load_factor_dynamics
     if self.distance == "dynamics":
@@ -922,18 +978,26 @@ class ExhaustivePlanner:
             current = self.model.predict_grid(current, path[:, step], actions[:, step])
             steps.append(current)
           imagined = torch.stack(steps, dim=1)  # [4^horizon, horizon, 64, 768]
-        else:  # B1: one predictor imagines grid and state latent together (the source model's latent rollout above is replaced)
+        else:  # B1: one predictor imagines grid and state latent together (the source model's latent rollout above is replaced); grid only: the grid alone
           module, latent = self.model.grid_predictor, info["emb"][0, :, -1:]  # the current frame's state latent for every sequence  [4^horizon, 1, D]
-          imagined, latents = self.model.rollout_grid(start[:, None], latent, actions, module.num_frames)  # [4^horizon, horizon, 64, 768], [4^horizon, horizon, D]
-          path = torch.cat([latent, latents], dim=1)
-          distance = (latents - info["goal_emb"][0, -1]).square().sum(dim=-1)  # [4^horizon, horizon]
-        token_weight = 1 - module.change_rate if self.patch_tokens == "steady" else torch.ones_like(module.change_rate)  # [64]
-        grid_distance = ((imagined - goal_grid).square().sum(dim=-1) * token_weight).sum(dim=-1)  # [4^horizon, horizon]
-        moves = (path[:, 1:] - path[:, :-1]).square().sum(dim=-1).flatten()
-        one_move = moves[moves > 1e-3 * moves.max()].median()  # the squared latent distance of one imagined move (blocked moves left out)
-        grid_moves = (torch.cat([start[:, None], imagined], dim=1).diff(dim=1).square().sum(dim=-1) * token_weight).sum(dim=-1).flatten()
+          imagined, latents = self.model.rollout_grid(start[:, None], latent if module.global_token else None, actions, module.num_frames)  # [4^horizon, horizon, 64, 768], [4^horizon, horizon, D] (None: grid only)
+          path = torch.cat([latent, latents], dim=1) if latents is not None else None
+          distance = (latents - info["goal_emb"][0, -1]).square().sum(dim=-1) if latents is not None else None  # [4^horizon, horizon]
+        if self.patch_tokens == "whitened":  # per token delta^T (S + lambda I)^-1 delta, up to the factor 1 / lambda (scale-free below): |delta|^2 minus its share along the usual change directions
+          basis, shrink = self.whitening["basis"], self.whitening["shrink"]  # [64, 768, r], [64, r]
+          token_distance = lambda delta: (delta.square().sum(dim=-1) - (shrink * torch.einsum("...td,tdr->...tr", delta, basis).square()).sum(dim=-1)).clamp(min=0)  # [..., 64]
+        else:
+          token_weight = 1 - module.change_rate if self.patch_tokens == "steady" else torch.ones_like(module.change_rate)  # [64]
+          token_distance = lambda delta: delta.square().sum(dim=-1) * token_weight
+        grid_distance = token_distance(imagined - goal_grid).sum(dim=-1)  # [4^horizon, horizon]
+        grid_moves = token_distance(torch.cat([start[:, None], imagined], dim=1).diff(dim=1)).sum(dim=-1).flatten()
         one_grid_move = grid_moves[grid_moves > 1e-3 * grid_moves.max()].median()  # the squared grid distance of one imagined move
-        distance = distance + self.patch_weight * one_move * grid_distance / one_grid_move.clamp(min=1e-8)
+        if path is None:  # grid only: the grid distance in imagined moves is the whole distance (patch_weight has nothing to weigh against)
+          distance = grid_distance / one_grid_move.clamp(min=1e-8)
+        else:
+          moves = (path[:, 1:] - path[:, :-1]).square().sum(dim=-1).flatten()
+          one_move = moves[moves > 1e-3 * moves.max()].median()  # the squared latent distance of one imagined move (blocked moves left out)
+          distance = distance + self.patch_weight * one_move * grid_distance / one_grid_move.clamp(min=1e-8)
       elif self.distance == "dynamics":  # the latent distance plus the mismatch of the predicted factors to the goal's exact factors (class docstring)
         from master_thesis.training.factor_dynamics import factor_state
 
