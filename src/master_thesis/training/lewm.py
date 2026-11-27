@@ -970,10 +970,20 @@ def lewm_forward(self, batch, stage, cfg, ):
       steps.append(current)
     imagined_grids, grid_targets = torch.stack(steps, dim=1), grids[:, start + 1:start + 1 + num_preds]  # [B, K, 64, 768]
     patch_errors = (imagined_grids.float() - grid_targets.float()).pow(2).mean(dim=(0, 2, 3))  # [K]
+    # per window how badly grid and latent were predicted (from one real frame): the self-play learner's replay priority ("surprise", training/self_play.py)
+    self.window_errors = ((imagined_grids.float() - grid_targets.float()).pow(2).mean(dim=(1, 2, 3)).detach() + (rollout_from_one.float() - embeddings[:, start + 1:start + 1 + num_preds].float()).pow(2).mean(dim=(1, 2)).detach())
     discount = cfg.loss.rollout.discount ** torch.arange(num_preds, device=embeddings.device, dtype=torch.float32)
     terms["patch_loss"] = (cfg.loss.patch.weight, (discount / discount.sum() * patch_errors).sum())
     if cfg.patch.joint_gradient:
       terms["patch_sigreg_loss"] = (cfg.loss.patch.sigreg_weight, self.sigreg(grids[:, start].transpose(0, 1)))  # per grid position over the batch: [64, B, 768], the last real frame of every window
+    if extensions.patch_ensemble:
+      # self-play M2's uncertainty: every member predicts the grid one move ahead from the real grid, real state latent and action (all detached: the
+      # ensemble only measures what the model knows), each on its own random half of the windows (bootstrap), so where data is thin they disagree
+      transitions = embeddings.shape[1] - 1
+      members = self.model.patch_ensemble(grids[:, :-1].detach().flatten(0, 1), embeddings[:, :-1].detach().flatten(0, 1), action_embeddings[:, :-1].detach().flatten(0, 1))  # [K, B * (T-1), 64, 768]
+      member_errors = (members.float() - grids[:, 1:].detach().flatten(0, 1).float()[None]).pow(2).mean(dim=(2, 3))  # [K, B * (T-1)]
+      halves = (torch.rand(members.shape[0], embeddings.shape[0], device=embeddings.device) < 0.5).float().repeat_interleave(transitions, dim=1)  # per member its windows
+      terms["ensemble_loss"] = (cfg.loss.patch.ensemble_weight, (member_errors * halves).sum() / halves.sum().clamp(min=1))
     if not self.training:  # per step the error relative to "nothing changes" (copying the last real frame's grid), over all tokens and the tokens that change
       stay = (grid_targets.float() - grids[:, start:start + 1].float()).pow(2)  # [B, K, 64, 768]
       changes = stay.mean(dim=-1) > 1e-2
@@ -1684,6 +1694,8 @@ def main(cfg: DictConfig) -> None:
     with open_dict(cfg):
       if not cfg.extensions.patch_joint:  # patch_joint: the patch predictor trains with the whole model from scratch
         cfg.model.pop("patch_predictor", None)
+      if not (cfg.extensions.patch_joint and cfg.extensions.patch_ensemble):  # the ensemble only exists next to the jointly trained patch predictor
+        cfg.model.pop("patch_ensemble", None)
       cfg.model.pop("grid_predictor", None)
   if cfg.extensions.factor_channel:  # the factor channel next to the frozen source model: the heads read the channel's latent
     if not (cfg.extensions.factor_heads or cfg.extensions.object_heads) or not cfg.get("init_weights"):

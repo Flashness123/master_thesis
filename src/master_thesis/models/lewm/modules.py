@@ -275,6 +275,28 @@ class PatchGridPredictor(nn.Module):
         return grid + self.out(self.norm(x))
 
 
+class GridEnsemble(nn.Module):
+    """
+    The self-playing agent's uncertainty (training/self_play.py M2; training/lewm.py extensions.patch_ensemble): `count` small
+    PatchGridPredictors, each trained on its own random half of the windows to predict the grid one move ahead from the real grid,
+    the real state latent and the action (everything detached: they only measure what the model knows). Where they agree on an imagined
+    move its outcome is known; where they disagree the model has not seen anything like it (Plan2Explore, Sekar et al. 2020:
+    disagreement approximates the information a real try would bring).
+
+    GETS (constructor): count -- members; the rest as PatchGridPredictor (smaller: each member is a cheap one-move model).
+    RETURNS: (forward) the members' next grids [count, N, tokens, 4 * token_dim] for grids [N, tokens, 4 * token_dim] and state and
+             action latents [N, cond_dim] (normalised as the patch predictor's grids).
+    """
+
+    def __init__(self, *, count=4, token_dim=192, layer=6, patches=16, slot_dim=32, width=128, depth=2, heads=4, dim_head=32, mlp_dim=512, cond_dim=192):
+        super().__init__()
+        self.members = nn.ModuleList([PatchGridPredictor(token_dim=token_dim, layer=layer, patches=patches, slot_dim=slot_dim, width=width, depth=depth, heads=heads,
+                                                         dim_head=dim_head, mlp_dim=mlp_dim, cond_dim=cond_dim) for _ in range(count)])
+
+    def forward(self, grid, emb, act_emb):
+        return torch.stack([member(grid, emb, act_emb) for member in self.members])
+
+
 class GridPredictor(PatchGridPredictor):
     """
     B1 (training/lewm.py extensions.grid_predictor): ONE predictor for the state latent and the 8 x 8 grid of the frozen encoder's patch

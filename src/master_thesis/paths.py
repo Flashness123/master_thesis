@@ -9,6 +9,7 @@ $STABLEWM_HOME/
 ├── datasets/<game>/d_jepa_<name>/      labelled plans for D-JEPA's ranker (environments/d_jepa_collection.py)
 ├── datasets/<game>/<dataset>_facts/    the game's facts (player cell, energy, key, ...) for every row of a dataset (environments/arc_facts.py)
 ├── evaluation/<game>/                  evaluation outputs, file names start with the dataset/model name
+├── selfplay/<game>/<run>/              the self-playing agent's runs (training/self_play.py): its own replay buffer, archives, solutions, progress
 └── models/<kind>/<run>/                everything of one trained model; kind = "lewm", "ppo" or "d_jepa"
 
 <game> is the base game id without version ("ls20-9607627b" -> "ls20").
@@ -78,6 +79,11 @@ def factor_targets_dir(game_id: str, dataset: str, tag: str) -> Path:
 def evaluation_dir(game_id: str) -> Path:
   """Folder for evaluation outputs (tables, plots, GIFs) of one game; file names start with the dataset or model name."""
   return stablewm_home() / "evaluation" / game_folder(game_id)  # e.g. evaluation/ls20
+
+
+def selfplay_dir(game_id: str, run: str) -> Path:
+  """Folder of one self-play run (training/self_play.py): the agent's own replay buffer, archives, solutions and progress log."""
+  return stablewm_home() / "selfplay" / game_folder(game_id) / run
 
 
 def model_dir(kind: str, name: str) -> Path:

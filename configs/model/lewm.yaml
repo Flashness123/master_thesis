@@ -72,6 +72,20 @@ patch_predictor:  # patch channel: the 8 x 8 grid of the frozen encoder's patch 
   mlp_dim: 1024
   cond_dim: ${embed_dim}
 
+patch_ensemble:  # self-play M2: small one-move grid predictors whose disagreement is the agent's uncertainty about an imagined move; built only with extensions.patch_ensemble
+  _target_: master_thesis.models.lewm.GridEnsemble
+  count: 4
+  token_dim: ${embed_dim}
+  layer: 6
+  patches: 16
+  slot_dim: 32
+  width: 128
+  depth: 2
+  heads: 4
+  dim_head: 32
+  mlp_dim: 512
+  cond_dim: ${embed_dim}
+
 grid_predictor:  # B1: ONE predictor for the state latent and the 8 x 8 grid of the frozen encoder's patch tokens together (64 grid tokens + 1 global token per frame); built only with extensions.grid_predictor
   _target_: master_thesis.models.lewm.GridPredictor
   token_dim: ${embed_dim}

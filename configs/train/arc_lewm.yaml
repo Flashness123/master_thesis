@@ -65,6 +65,7 @@ extensions:  # defaults = plain LeWM (one_step_loss only); switch on the additio
   factor_channel: false  # with factor / object heads and init_weights: the source model stays frozen and a small factor channel learns next to it (model.factor_encoder on the grid, model.factor_predictor; the heads read the channel's latent, counterfactuals and room_floor act on it; loss.channel); the planner adds its distance (lewm_analysis distance "channel")
   patch_channel: false  # with init_weights: the source model stays frozen and model.patch_predictor learns to imagine the 8 x 8 grid of its encoder's patch tokens (the planner's distance "patch")
   patch_joint: false  # Stage A from scratch, with rollout_loss: model.patch_predictor trains together with the whole model (no frozen source): it imagines this encoder's grid of patch tokens along the latent predictor's imagined states (patch.joint_gradient: whether the grid loss also shapes the encoder); the planner's distance "patch"
+  patch_ensemble: false  # self-play M2, with patch_joint: model.patch_ensemble learns one move ahead from real frames (each member on its own half of the windows), its disagreement on imagined moves is the explorer's uncertainty (training/self_play.py)
   grid_predictor: false  # B1, with init_weights and rollout_loss: the source model's encoder stays frozen and ONE predictor (model.grid_predictor) learns to imagine its state latent and the 8 x 8 grid of its patch tokens together (the planner's distance "grid"); its own predictor is not used
   counterfactual_keys: false  # with fact_heads and/or latent_shaping: one frame per window is also shown with another key shape, colour or rotation (key_patches.npz of the facts), the only frames that differ in one key property alone
 
@@ -170,6 +171,7 @@ loss:
   patch:  # extensions.patch_channel and patch_joint
     weight: 1.0  # the grid rollout's squared error (per number, normalised tokens), discounted per step as loss.rollout
     sigreg_weight: 0.09  # extensions.patch_joint with patch.joint_gradient: SIGReg on every grid position (as loss.sigreg.weight)
+    ensemble_weight: 1.0  # extensions.patch_ensemble: the members' one-move grid error (detached inputs: it trains only the ensemble)
   grid:  # extensions.grid_predictor
     weight: 1.0  # the imagined grids' squared error (per number, normalised tokens), discounted per step and averaged over the real start lengths as loss.rollout
     global_weight: 1.0  # the imagined state latents' squared error against the frozen encoder's latents of the real frames, the same way

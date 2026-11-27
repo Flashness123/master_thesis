@@ -32,13 +32,16 @@ class JEPA(nn.Module):
                       the frozen state latent; the planner adds its distance (distance "patch").
     grid_predictor  -- optional (B1): GridPredictor, ONE predictor for the state latent and that grid together, in place of predictor +
                       patch_predictor; the planner imagines both with it (distance "grid").
+    patch_ensemble  -- optional (self-play M2): GridEnsemble, small one-move grid predictors whose disagreement on an imagined move is the
+                      agent's uncertainty (training/self_play.py).
 
   Training uses only encode() + predict()
   Inference uses CEM = rollout()/criterion()/get_cost()
   """
   def __init__(self, encoder, predictor, action_encoder, projector=None, pred_proj=None, action_decoder=None, fact_decoder=None, factor_decoder=None,
-               factor_encoder=None, factor_predictor=None, patch_predictor=None, grid_predictor=None, ):
+               factor_encoder=None, factor_predictor=None, patch_predictor=None, grid_predictor=None, patch_ensemble=None, ):
     super().__init__()
+    self.patch_ensemble = patch_ensemble  # self-play M2 (optional): uncertainty of imagined moves. None = none.
     self.patch_predictor = patch_predictor  # patch channel (optional): the grid of patch tokens one move ahead. None = none, so older runs still load.
     self.grid_predictor = grid_predictor  # B1 (optional): the state latent and the grid of patch tokens one move ahead, by one predictor. None = none.
     self.factor_decoder = factor_decoder  # factor heads (optional): the look of the screen regions and four numbers per object family found by training/factor_discovery.py. None = none.
