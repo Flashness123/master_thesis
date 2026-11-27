@@ -121,6 +121,12 @@ patch:  # extensions.patch_channel, grid_predictor and patch_joint
   stats_batches: 8  # training batches whose frames set the grid's per-number mean and spread before training
   joint_gradient: false  # extensions.patch_joint: the grid loss also trains the encoder (true; with SIGReg per grid position, loss.patch.sigreg_weight) or reads it without a gradient (false)
   stats_momentum: 0.01  # extensions.patch_joint: per training step the grid's normalisation and per-token change rates move this far towards the batch's (the encoder changes)
+  grid_only: false  # extensions.patch_joint: the grid-only predictor (model.grid_predictor with global_token false: 64 grid tokens, no state latent in or out) instead of the patch predictor; the latent losses stay as the encoder's teacher
+  target: online  # extensions.patch_joint with joint_gradient: where the grid targets come from. online = the same encoder pass with its gradient (A-scratch grad: collapsed);
+                  # detached = the same tokens without a gradient (SimSiam's stop-gradient: the encoder learns only through the predictor's input grid);
+                  # ema = a slowly following copy of the encoder, without a gradient (I-JEPA / V-JEPA / BYOL; ema_momentum)
+  encoder_gradient_scale: 1.0  # extensions.patch_joint with joint_gradient: the grid losses' gradient into the encoder is multiplied by this (0.1 = the latent losses keep the upper hand)
+  ema_momentum: 0.996  # patch.target ema: per training step the target encoder keeps this share of itself and takes the rest from the encoder
 
 loss:
   one_step:  # extensions.one_step_loss
@@ -172,6 +178,7 @@ loss:
     weight: 1.0  # the grid rollout's squared error (per number, normalised tokens), discounted per step as loss.rollout
     sigreg_weight: 0.09  # extensions.patch_joint with patch.joint_gradient: SIGReg on every grid position (as loss.sigreg.weight)
     ensemble_weight: 1.0  # extensions.patch_ensemble: the members' one-move grid error (detached inputs: it trains only the ensemble)
+    inverse_weight: 0.0  # extensions.patch_joint: cross-entropy of model.grid_inverse naming the move from two consecutive grids (as loss.action: blocked moves left out); 0 = off (no head)
   grid:  # extensions.grid_predictor
     weight: 1.0  # the imagined grids' squared error (per number, normalised tokens), discounted per step and averaged over the real start lengths as loss.rollout
     global_weight: 1.0  # the imagined state latents' squared error against the frozen encoder's latents of the real frames, the same way
