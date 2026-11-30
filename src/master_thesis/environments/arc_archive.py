@@ -13,6 +13,10 @@ GAME_OVER / WIN and levels_completed.
             at least 80% of the states where they change at all; in ls20 the energy bar and the lives display). Without them every
             move would be a new state (the energy differs), with them a cell is "everything the actions control": where things are,
             which looks they have, what is left. Of all ways into a cell the shortest is kept, so the clock (energy) is spent least.
+            Something that moves on its own is not a clock even though no action changes where it goes (wa30's helpers carrying boxes
+            into zones): a change in which a colour leaves some pixels and enters touching ones is motion and never counts as alike, a
+            counter only empties or fills its pixels. Pixel verdicts start fresh in every level (pixel (r, c) is a wall in one level and
+            a path in the next); only the fixed boxes' evidence (status bars sit at the same place in every level) carries over.
             Until the clock is known a cell is the exact frame. The share matters: the energy bar also changes differently for one move
             (onto a refill) but alike in almost every other state, so its amount stays out of the cells, while the refill itself (it
             disappears only when stepped on) and the key's look (it changes only with the move onto a changer) stay in.
@@ -62,9 +66,10 @@ class Cell:
 
 class Archive:
   """
-  GETS (constructor): level -- the level it explores; clock -- a clock mask learned before (e.g. in the previous level), or None;
-           situations -- two-part cell keys and two-stage selection (module docstring); tests -- test rare changes by trying the other
-           actions; test_budget -- most real moves per level spent on tests; minimum -- states of evidence before a pixel can be clock.
+  GETS (constructor): level -- the level it explores; clock -- a clock mask to start from (e.g. a saved one), or None; situations --
+           two-part cell keys and two-stage selection (module docstring); tests -- test rare changes by trying the other actions;
+           test_budget -- most real moves per level spent on tests; minimum -- states of evidence before a pixel can be clock; boxes --
+           the fixed boxes' evidence of the game's earlier levels {box: [alike, changed]} (its verdicts are the start mask), or None.
   DOES:    add_attempt() files an attempt's frames into cells (new cells, shorter prefixes, tried actions), collects per-pixel evidence
            from frames where every action was tried and queues tests of rare changes; take_tests() hands out the queued tests;
            select() draws cells to return to; update_clock() recomputes the clock mask and refile() files every cell under its key
@@ -73,15 +78,24 @@ class Archive:
            .objects -- FrameObjects set by the caller (situations and tests need the player), or None.
   """
 
-  def __init__(self, level: int, clock=None, situations: bool = False, tests: bool = False, test_budget: int = 0, minimum: int = 3, evidence=None):
+  def __init__(self, level: int, clock=None, situations: bool = False, tests: bool = False, test_budget: int = 0, minimum: int = 3, boxes=None):
     self.level, self.situations, self.tests, self.test_budget, self.minimum = level, situations, tests, test_budget, minimum
     self.clock = np.zeros(4096, bool) if clock is None else np.asarray(clock, bool).copy()
     self.cells: dict[bytes, Cell] = {}
     self.actions: list[int] = []  # the level's available actions (from the API)
     self.changes: dict[bytes, dict[int, np.ndarray]] = {}  # per cell: from its representative frame exactly, the frame each action led to
-    # per pixel: states where every action changed it to the same value / where some action changed it; evidence = (alike, changed) of an earlier
-    # level of the same game carries over (what the actions control is the game's, not the level's)
-    self.alike, self.changed = (np.zeros(4096, np.int64), np.zeros(4096, np.int64)) if evidence is None else (evidence[0].copy(), evidence[1].copy())
+    # per pixel: states where every action changed it to the same value / where some action changed it, in this level only: the layout differs
+    # between levels, so an earlier level's pixel evidence would speak about other things (a helper's path there is a wall or a goal here)
+    # tests are aimed at rare changes (a refill, a life lost), so their evidence is biased towards the exceptions: it only decides pixels that ordinary
+    # evidence (the representatives', drawn as exploration comes) leaves undecided, it never overrules it (else a refill test unmasks the energy bar)
+    self.alike, self.changed, self.test_alike, self.test_changed = (np.zeros(4096, np.int64) for _ in range(4))
+    # per fixed box (the discovered objects' fixed places: a status bar, a key box) the same evidence for the box as a whole: a bar that a refill fills
+    # at once gives controlled evidence to all its pixels in one state, while each pixel changes alike only when the bar passes it; as a whole the bar
+    # changes alike under almost every move. {box (row, column, height, width): [alike, changed]}. A fixed box is at the same place in most levels
+    # (that is how it was found), so its evidence carries over: the energy bar is masked from a new level's first move
+    self.box_evidence = {} if boxes is None else {box: list(counts) for box, counts in boxes.items()}
+    if self.box_evidence:
+      self.update_clock()
     self.pending: dict[bytes, dict] = {}  # tests: per frame (frame_hash) its prefix, the frame and the frame each action led to so far
     self.queue: list[bytes] = []  # tests not handed out yet
     self.tested: set[bytes] = set()  # frames already tested (or being tested)
@@ -89,30 +103,82 @@ class Archive:
     self.objects = None
     self.solution = None
 
-  def key(self, grid) -> bytes:
-    """the cell of a frame: the hash of the frame with its clock pixels blanked (16 bytes) and the player's place (2 bytes; 255, 255 when
-    no player is known); with situations the player's sprite is painted over with the floor colour around it (the most common colour of
-    its ring), so the first 16 bytes are the situation, the same wherever the player stands"""
+  def situation(self, grid):
+    """GETS: a frame [4096]. RETURNS: (the hash of the frame with its clock pixels blanked and the player's sprite painted over with the floor colour
+    around it (the most common colour of its ring) -- the same wherever the player stands; the player's place (row, column)), or (None, None)
+    while no single player is found (objects unknown yet)."""
+    if self.objects is None or not self.objects.ready:
+      return None, None
     original = np.asarray(grid, np.uint8).reshape(64, 64)
-    grid, place = np.where(self.clock.reshape(64, 64), 255, original), (255, 255)
-    if self.situations and self.objects is not None and self.objects.ready:
-      players = [(row, column, mask) for kind, row, column, mask in self.objects.objects(original) if kind == self.objects.player]  # found in the frame as shown
-      if len(players) == 1:
-        row, column, mask = players[0]
-        sprite = np.zeros((64, 64), bool)
-        sprite[row:row + mask.shape[0], column:column + mask.shape[1]] = mask
-        ring = ndimage.binary_dilation(sprite) & ~sprite
-        grid[sprite] = np.bincount(original[ring], minlength=16).argmax()
-        place = (row, column)
-    return frame_hash(grid) + bytes(place)
+    players = [(row, column, mask) for kind, row, column, mask in self.objects.objects(original) if kind == self.objects.player]  # found in the frame as shown
+    if len(players) != 1:
+      return None, None
+    row, column, mask = players[0]
+    sprite = np.zeros((64, 64), bool)
+    sprite[row:row + mask.shape[0], column:column + mask.shape[1]] = mask
+    painted = np.where(self.clock.reshape(64, 64), 255, original)
+    painted[sprite] = np.bincount(original[ndimage.binary_dilation(sprite) & ~sprite], minlength=16).argmax()
+    return frame_hash(painted), (row, column)
 
-  def evidence(self, grid, outcomes: dict):
-    """GETS: a frame [4096] and {action: the frame it led to} for at least two actions. DOES: per pixel, counts the state as changed (some
-    action changed it) and as alike (every action changed it, all to the same value)."""
-    before, after = np.asarray(grid, np.uint8).reshape(-1), np.stack([np.asarray(frame, np.uint8).reshape(-1) for frame in outcomes.values()])
+  def content(self, grid):
+    """GETS: a frame [4096]. RETURNS: what a move's event changes, without singling out any object (None while the objects are unknown): the colour
+    histogram of the pixels off the clock that are neither background nor a colour of a mobile type (FrameObjects player_free: whatever moves often,
+    merged with what it touches or not), and the pixels of the fixed boxes that are not clock. Something moving changes neither; an object gone or
+    added, or a fixed box showing another look (a key turned), does."""
+    if self.objects is None or not self.objects.ready:
+      return None
+    frame, clock = np.asarray(grid, np.uint8).reshape(64, 64), self.clock.reshape(64, 64)
+    keep = ~clock & ~np.isin(frame, self.objects.background) & ~np.isin(frame, list(self.objects.mobile_colours))
+    boxes = b"".join(frame[r:r + h, c:c + w].tobytes() for r, c, h, w in self.objects.fixed if clock[r:r + h, c:c + w].mean() < 0.5)
+    return np.bincount(frame[keep], minlength=16).astype(np.int32).tobytes() + boxes
+
+  def key(self, grid) -> bytes:
+    """the cell of a frame (18 bytes): with situations its situation and the player's place; else (or while no player is known) the hash of the
+    frame with its clock pixels blanked and 255, 255"""
+    if self.situations:
+      situation, place = self.situation(grid)
+      if situation is not None:
+        return situation + bytes(place)
+    return frame_hash(np.where(self.clock, 255, np.asarray(grid, np.uint8).reshape(-1))) + bytes((255, 255))
+
+  def evidence(self, grid, outcomes: dict, test: bool = False):
+    """GETS: a frame [4096], {action: the frame it led to} for at least two actions, whether it comes from a test. DOES: per pixel, counts the
+    state as changed (some action changed it) and as alike (every action changed it, all to the same value, and not as part of something
+    moving), as ordinary or test evidence."""
+    before = np.asarray(grid, np.uint8).reshape(-1)
+    acted = [np.asarray(frame, np.uint8).reshape(-1) for frame in outcomes.values() if (np.asarray(frame, np.uint8).reshape(-1) != before).any()]
+    if len(acted) < 2 or all(np.array_equal(frame, acted[0]) for frame in acted[1:]):  # a move that changed nothing at all (the goal with the wrong key), or
+      return  # every move leading to the same frame (a life lost: the level restarts whatever is pressed): the choice made no difference, so no evidence
+    after = np.stack(acted)
     changed = (after != before).any(axis=0)
+    # motion: per outcome, a piece of the change (touching changed pixels) in which some colour was there before at one pixel and is there after at
+    # another has moved (a helper stepping: its colour leaves its old pixels and enters the new ones, the floor's the other way round); a bar
+    # that shrinks or fills only loses or gains its colour. Moving pixels never count as alike: where things are stays in the cells
+    moving = np.zeros(4096, bool)
+    for frame in after:
+      pieces, count = ndimage.label((frame != before).reshape(64, 64), structure=np.ones((3, 3), bool))
+      pieces = pieces.reshape(-1)
+      inside = pieces > 0
+      colours_before, colours_after = np.zeros((count + 1, 16), bool), np.zeros((count + 1, 16), bool)
+      colours_before[pieces[inside], before[inside]] = True
+      colours_after[pieces[inside], frame[inside]] = True
+      moved = (colours_before & colours_after).any(axis=1)  # per piece
+      moving |= inside & moved[pieces]
+    alike = changed & ~moving & (after != before).all(axis=0) & (after == after[0]).all(axis=0)
+    if test:
+      self.test_changed += changed
+      self.test_alike += alike
+      return
     self.changed += changed
-    self.alike += changed & (after != before).all(axis=0) & (after == after[0]).all(axis=0)
+    self.alike += alike
+    for row, column, height, width in (self.objects.fixed if self.objects is not None and self.objects.ready else []):  # the fixed boxes as wholes (ordinary evidence only)
+      box_before = before.reshape(64, 64)[row:row + height, column:column + width]
+      box_after = after.reshape(-1, 64, 64)[:, row:row + height, column:column + width]
+      moved = (box_after != box_before).reshape(len(box_after), -1).any(axis=1)  # per action: did the box change
+      if moved.any():
+        counts = self.box_evidence.setdefault((row, column, height, width), [0, 0])
+        counts[0] += bool(moved.all() and (box_after == box_after[0]).all() and not moving.reshape(64, 64)[row:row + height, column:column + width].any())
+        counts[1] += 1
 
   def take_tests(self, limit: int) -> list:
     """RETURNS: up to `limit` tests [(prefix, frame_hash, action)]: per queued frame every action not tried from it yet (while the test
@@ -121,7 +187,7 @@ class Archive:
     while self.queue and len(handed) < limit:
       here = self.queue[0]
       test = self.pending.get(here)
-      if test is None or not (test["rare"] & ~self.clock & (self.changed < self.minimum)).any():  # meanwhile clock or tested enough elsewhere: nothing left to learn
+      if test is None or not (test["rare"] & ~self.clock & (self.changed < self.minimum) & (self.test_changed < self.minimum)).any():  # meanwhile decided: nothing left to learn
         self.queue.pop(0)
         self.pending.pop(here, None)
         continue
@@ -163,9 +229,9 @@ class Archive:
       if test is not None:  # a frame under test: one more action's outcome
         test["outcomes"].setdefault(int(action), frames[step + 1].copy())
         if set(test["outcomes"]) >= set(self.actions):
-          self.evidence(test["grid"], self.pending.pop(here)["outcomes"])
+          self.evidence(test["grid"], self.pending.pop(here)["outcomes"], test=True)
       elif self.tests and here not in self.tested and self.objects is not None and self.objects.ready:
-        rare = (frames[step + 1] != frames[step]) & ~self.clock & (self.changed < self.minimum)  # changed pixels with too little evidence
+        rare = (frames[step + 1] != frames[step]) & ~self.clock & (self.changed < self.minimum) & (self.test_changed < self.minimum)  # changed pixels with too little evidence
         if rare.any():
           rare = rare.reshape(64, 64)
           for grid in (frames[step], frames[step + 1]):  # not the player's own pixels (where it was and where it is): moving is no news
@@ -237,16 +303,24 @@ class Archive:
       self.cells[key].chosen += 1
     return chosen
 
-  def update_clock(self, share: float = 0.8) -> bool:
+  def update_clock(self, share: float = 0.8, box_share: float = 0.5) -> bool:
     """
     GETS:    share -- a pixel is a clock pixel if every action changed it to the same value in at least this share of the states where
-             it changed at all (and that in at least `minimum` states).
-    DOES:    recomputes the clock mask; a pixel with too little evidence in this level keeps its verdict from before (the mask learned in
-             earlier levels carries over until this level's evidence decides); if it changed, files every cell under its new key (refile).
+             it changed at all (and that in at least `minimum` states); box_share -- the same for a fixed box as a whole: a status bar changes
+             alike under most moves (measured 67-80% of the states: one move can also add to it), a key box only at restarts (about 10%), so
+             the majority decides.
+    DOES:    recomputes the clock mask; a pixel with too little evidence in this level keeps its verdict from before (from earlier in this
+             level, or the start mask); test evidence decides only pixels with too little ordinary evidence; a fixed box (environments/
+             arc_objects.py) with enough evidence, also from earlier levels, is decided as a whole (all its pixels clock or none); if it
+             changed, files every cell under its new key (refile).
     RETURNS: whether the mask changed.
     """
-    decided = self.changed >= self.minimum
-    clock = np.where(decided, self.alike >= share * np.maximum(self.changed, 1), self.clock)
+    by_tests = np.where(self.test_changed >= self.minimum, self.test_alike >= share * np.maximum(self.test_changed, 1), self.clock)  # only where ordinary evidence is thin
+    clock = np.where(self.changed >= self.minimum, self.alike >= share * np.maximum(self.changed, 1), by_tests).reshape(64, 64)
+    for (row, column, height, width), (alike, changed) in self.box_evidence.items():  # a fixed box with enough evidence: its verdict as a whole decides all its pixels
+      if changed >= self.minimum:
+        clock[row:row + height, column:column + width] = alike >= box_share * changed
+    clock = clock.reshape(-1)
     if np.array_equal(clock, self.clock):
       return False
     self.clock = clock
