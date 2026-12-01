@@ -4,7 +4,7 @@ import torch.nn.functional as F
 from einops import rearrange
 
 def modulate(x, shift, scale):
-    """AdaLN-zero modulation"""
+    """AdaLN-zero modulation = LayerNorm but the parameters come again form a condition vector, so n an action-conditioned world model, different actions can produce different scaling and shifting parameters, even when the input observation is identical"""
     return x * (1 + scale) + shift
 
 class SIGReg(torch.nn.Module):
@@ -69,39 +69,36 @@ class Attention(nn.Module):
             else nn.Identity()
         )
 
-    def forward(self, x, causal=True):
+    def forward(self, x, causal=True, mask=None):
         """
         x : (B, T, D)
+        mask : optional (T, T) bool, True where a token (row) may attend to another (column); use with causal=False
         """
         x = self.norm(x)
         drop = self.dropout if self.training else 0.0
         qkv = self.to_qkv(x).chunk(3, dim=-1)  # q, k, v: (B, heads, T, dim_head)
         q, k, v = (rearrange(t, "b t (h d) -> b h t d", h=self.heads) for t in qkv)
-        out = F.scaled_dot_product_attention(q, k, v, dropout_p=drop, is_causal=causal)
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, dropout_p=drop, is_causal=causal)
         out = rearrange(out, "b h t d -> b t (h d)")
         return self.to_out(out)
 
 class ConditionalBlock(nn.Module):
-    """Transformer block with AdaLN-zero conditioning"""
+    """Transformer block with AdaLN-zero conditionin, causal attention over time - has history, predicts next CLS, latent predictor = 6x ConditionalBlock"""
 
     def __init__(self, dim, heads, dim_head, mlp_dim, dropout=0.0):
         super().__init__()
 
-        self.attn = Attention(dim, heads=heads, dim_head=dim_head, dropout=dropout)
-        self.mlp = FeedForward(dim, mlp_dim, dropout=dropout)
-        self.norm1 = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-6)
+        self.attn = Attention(dim, heads=heads, dim_head=dim_head, dropout=dropout) # communication between the 64 patches, later in the predictor we limit this to just its neighbours (3x3)
+        self.mlp = FeedForward(dim, mlp_dim, dropout=dropout)                       # mlp for each of the patches by itself
+        self.norm1 = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-6)          
         self.norm2 = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-6)
-        self.adaLN_modulation = nn.Sequential(
-            nn.SiLU(), nn.Linear(dim, 6 * dim, bias=True)
-        )
+        self.adaLN_modulation = nn.Sequential(nn.SiLU(), nn.Linear(dim, 6 * dim, bias=True))  # getting the shift, scale, gate parameters for adaLN-zero 
 
         nn.init.constant_(self.adaLN_modulation[-1].weight, 0)
         nn.init.constant_(self.adaLN_modulation[-1].bias, 0)
 
     def forward(self, x, c):
-        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = (
-            self.adaLN_modulation(c).chunk(6, dim=-1)
-        )
+        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = (self.adaLN_modulation(c).chunk(6, dim=-1))
         x = x + gate_msa * self.attn(modulate(self.norm1(x), shift_msa, scale_msa))
         x = x + gate_mlp * self.mlp(modulate(self.norm2(x), shift_mlp, scale_mlp))
         return x
@@ -206,6 +203,85 @@ class Embedder(nn.Module):
         x = self.embed(x)
         return x
 
+class SpatialConditionalBlock(ConditionalBlock):
+    """Transformer block with AdaLN-zero conditionin, spatial attention - has no history, predicts next grid (64x768), Grid predictor = 6x SpatialConditionalBlock""" # Why 768? ,  We need to add history later, to see things moving on top of each other
+
+    def forward(self, x, c, mask=None):
+        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.adaLN_modulation(c).chunk(6, dim=-1)
+        x = x + gate_msa * self.attn(modulate(self.norm1(x), shift_msa, scale_msa), causal=False, mask=mask)
+        x = x + gate_mlp * self.mlp(modulate(self.norm2(x), shift_mlp, scale_mlp))
+        return x
+
+
+class GridPredictor(nn.Module):
+    """
+    The patch world model imagines the 8x8 grid of the encoder's patch tokens one move ahead - used to be able to attend to details.
+
+    GETS:    which encoder output to read (layer 6; 16 x 16 patch tokens of 192 numbers), the size of the network (slot_dim, width, depth,
+             heads, dim_head, mlp_dim), the size of the action latent (cond_dim) and how many frames it sees (num_frames, 1 = the current one).
+    DOES:    stack() creates the grid that is predicted and that the planner compares: 64 places, each the 2x2 patch tokens under it side by side, normalised - done to save computation during attention 
+             forward() predicts how every place changes after a move: full attention between all the 64 patches to see information form far away; Predictor starts as "nothing changes" and learns only the changes. 
+             change_rate (kept by the training step) says how often each place changes, so the planner can turn down clocks such as the step bar.
+    RETURNS: (forward) the grid after the move [N, 64, 768].
+    """
+
+
+
+
+    def __init__(self, *, token_dim=192, layer=6, patches=16, slot_dim=64, width=256, depth=6, heads=8, dim_head=32, mlp_dim=1024, cond_dim=192, num_frames=1,
+                 dropout=0.0):
+        super().__init__()
+        self.layer, self.patches, self.token_dim, self.num_frames = layer, patches, token_dim, num_frames
+        self.tokens = (patches // 2) ** 2  # 64 grid tokens
+        self.slot = nn.Linear(token_dim, slot_dim)  # one layer that reads each of the four patch tokens of a place, with the same weights for all four. An object then looks the same whichever quarter it sits in
+        self.join = nn.Linear(4 * slot_dim, width)  # joins the four 64-number readings into one 256-number vector per place. Its weights are different for each quarter, so which quarter held what is kept
+        self.position = nn.Parameter(torch.randn(1, self.tokens, width) * 0.02)  # per place
+        self.condition = nn.Linear(cond_dim, width)  # turns the move's action latent 192 into the 256-number condition c that each block's AdaLN reads
+        self.blocks = nn.ModuleList([SpatialConditionalBlock(width, heads, dim_head, mlp_dim, dropout) for _ in range(depth)]) # the 6 blocks, each with attention over places plus an MLP, steered by c
+        self.norm = nn.LayerNorm(width)
+        self.out = nn.Linear(width, 4 * token_dim)
+        self.frame_position = nn.Parameter(torch.randn(1, num_frames, 1, width) * 0.02)  # per frame of the history
+        self.mixers = nn.ModuleList([nn.Conv2d(width, width, 3, padding=1, groups=width) for _ in range(depth)])  # one 3×3 convolution per block, run over the 8×8 arrangement of places, meant as an additional bias towards local effects, didnt have any effect, kept for legacy functionality - can be removed if no models loaded
+        for module in (self.out, *self.mixers):  # zero at the start: "nothing changes"
+            nn.init.zeros_(module.weight)
+            nn.init.zeros_(module.bias)
+        self.register_buffer("mean", torch.zeros(4 * token_dim))
+        self.register_buffer("std", torch.ones(4 * token_dim))
+        self.register_buffer("change_rate", torch.zeros(self.tokens))
+
+    def stack(self, patch_tokens):
+        """
+        turns the encoder's 256 patch tokens into the 64 grid tokens 8x8 x (2×2)
+        GETS:    patch_tokens -- [N, patches * patches, token_dim] (row by row, without the CLS token).
+        RETURNS: the normalised grid [N, (patches / 2)^2, 4 * token_dim]: per 2 x 2 block its tokens side by side (top-left, top-right,
+                 bottom-left, bottom-right), the blocks row by row.
+        """
+        side = self.patches // 2
+        blocks = patch_tokens.reshape(-1, side, 2, side, 2, self.token_dim).permute(0, 1, 3, 2, 4, 5).reshape(-1, side * side, 4 * self.token_dim)
+        return (blocks - self.mean) / self.std
+
+    def forward(self, grids, act_emb):
+        """
+        current grid + move → next grid, no history yet
+        GETS:    grids -- normalised grids [N, T, 64, 4 * token_dim] of T <= num_frames frames, real or imagined; act_emb -- the action latents
+                 of the moves taken in them [N, T, cond_dim].
+        RETURNS: the grid after the last frame's move [N, 64, 4 * token_dim].
+        """
+        count, frames = grids.shape[:2]
+        x = self.join(self.slot(grids.unflatten(-1, (4, self.token_dim))).flatten(-2)) + self.position[:, None]  # each place's 768 numbers split back into its four quarters (the order stack made: TL, TR, BL, BR), then the same layer reads each quarter, then merged into one vector per place, with quarter-specific weights 
+        x = (x + self.frame_position[:, :frames]).flatten(1, 2)  # [N, T x 64, width], one vector per frame, added to all 64 places of that frame
+        c = self.condition(act_emb)[:, :, None].expand(-1, -1, self.tokens, -1).flatten(1, 2)  # every token of a frame gets its frame's move
+        frame = torch.arange(frames, device=x.device).repeat_interleave(self.tokens)
+        mask = frame[None, :] <= frame[:, None]  # a token sees its own frame and the earlier ones
+        side = self.patches // 2
+        for mixer, block in zip(self.mixers, self.blocks):
+            places = x.reshape(count * frames, side, side, -1).permute(0, 3, 1, 2)  # [N x T, width, 8, 8]
+            x = x + mixer(places).permute(0, 2, 3, 1).reshape(count, frames * self.tokens, -1)  # each token adds what its 8 neighbours hold
+            x = block(x, c, mask)
+        last = self.norm(x).unflatten(1, (frames, self.tokens))[:, -1]  # [N, 64, width] keep only the last frame's 64 tokens; that frame's move is the one we predict the result of
+        return grids[:, -1] + self.out(last) # for each place, the change of its four patch tokens added to the real input grid of the last frame. This is the "learn only the changes"
+
+
 class MLP(nn.Module):
     """Simple MLP with optional normalization and activation"""
 
@@ -233,7 +309,7 @@ class MLP(nn.Module):
         return self.net(x)
 
 class ARPredictor(nn.Module):
-    """Autoregressive predictor for next-step embedding prediction."""
+    """Autoregressive predictor predicting the CLS token, used to teach the embeddings"""
 
     def __init__(
         self,

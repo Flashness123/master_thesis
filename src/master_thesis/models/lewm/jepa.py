@@ -17,12 +17,16 @@ class JEPA(nn.Module):
     predictor      -- ARPredictor; causal transformer, predicts the next state latent given history+actions.
     projector      -- MLP 192->2048->192 (BatchNorm); post-processes the CLS token into the state latent.
     pred_proj      -- MLP 192->2048->192; post-processes the predictor's output.
+    action_decoder -- optional (Delta-JEPA): MLP 192->512->7, the action behind a latent difference.
+    grid_predictor -- optional (patch world model): GridPredictor, the 8 x 8 grid of the encoder's patch tokens one move ahead; the
+                      planner imagines and compares grids with it (encode_grid, rollout_grid).
 
-  Training uses only encode() + predict() 
+  Training uses only encode() + predict()
   Inference uses CEM = rollout()/criterion()/get_cost()
   """
-  def __init__(self, encoder, predictor, action_encoder, projector=None, pred_proj=None, action_decoder=None, ):
+  def __init__(self, encoder, predictor, action_encoder, projector=None, pred_proj=None, action_decoder=None, grid_predictor=None, ):  # an old S+D+T or LeWM checkpoint has no grid weights and loads exactly as before
     super().__init__()
+    self.grid_predictor = grid_predictor  # the patch world model (optional). None = none, so older runs still load.
 
     self.encoder = encoder
     self.predictor = predictor
@@ -102,6 +106,35 @@ class JEPA(nn.Module):
       next_emb = self.predict(emb[:, -history_size:], act_emb[:, :n][:, -history_size:])[:, -1:]  # the last position predicts the next state
       emb = torch.cat([emb, next_emb], dim=1)  # feed the prediction back in
     return emb[:, start:]
+
+  def encode_grid(self, pixels):
+    """
+    The grid of the patch world model: the encoder's patch tokens of the grid predictor's layer, 2 x 2 of them stacked into one grid token
+    and normalised (GridPredictor.stack).
+
+    GETS:    pixels -- images [N, 3, 224, 224].
+    RETURNS: grids [N, 64, 4 * 192].
+    """
+    output = self.encoder(pixels.float(), interpolate_pos_encoding=True, output_hidden_states=True)
+    return self.grid_predictor.stack(output.hidden_states[self.grid_predictor.layer][:, 1:])  # [:, 1:]: without the CLS token
+
+  def rollout_grid(self, grids, act_emb, history_size: int = None):
+    """
+    Imagine grids autoregressively with the grid predictor (gradients in training, no_grad in the planner), as predict_rollout does with latents.
+
+    GETS:    grids        -- the real starting grids [B, T0, 64, 4 * 192] (normalised, encode_grid).
+             act_emb      -- action latents [B, T0 + K - 1, 192]: e(a_i) is the action taken in frame i, as in predict_rollout.
+             history_size -- most frames the predictor sees (None: the predictor's num_frames); older ones drop out.
+    DOES:    from the last history_size grids and their actions predict the next frame's grid, append it, repeat K times.
+    RETURNS: the K imagined grids [B, K, 64, 4 * 192].
+    """
+    history_size = history_size or self.grid_predictor.num_frames
+    start = grids.size(1)
+    for _ in range(act_emb.size(1) - start + 1):
+      n = grids.size(1)  # frames so far: real ones, then our own predictions
+      next_grid = self.grid_predictor(grids[:, -history_size:], act_emb[:, :n][:, -history_size:])
+      grids = torch.cat([grids, next_grid[:, None]], dim=1)  # feed the prediction back in
+    return grids[:, start:]
 
   ####################
   ## Inference only ##

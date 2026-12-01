@@ -53,3 +53,17 @@ pred_proj:
   norm_fn:
     _target_: torch.nn.BatchNorm1d
     _partial_: true
+
+grid_predictor:  # the patch world model: the 8 x 8 grid of the encoder's patch tokens (2 x 2 stacked, nothing averaged) one move ahead; built only with extensions.patch_joint (training/lewm.py drops it otherwise)
+  _target_: master_thesis.models.lewm.GridPredictor
+  token_dim: ${embed_dim}
+  layer: 6  # the ViT layer whose patch tokens make the grid (layer 6 holds the changers best)
+  patches: 16  # 224 / 14 patch tokens per side
+  slot_dim: 64  # what the shared slot layer keeps of each patch token (inside the predictor only; targets stay the full tokens)
+  width: 256
+  depth: 6
+  heads: 8
+  dim_head: 32
+  mlp_dim: 1024
+  cond_dim: ${embed_dim}
+  num_frames: 1  # frames it attends to: the current grid alone, as the planner starts from one real frame

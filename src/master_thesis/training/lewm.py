@@ -445,6 +445,7 @@ def lewm_forward(self, batch, stage, cfg, ):
              prediction -- LeWM's one-step teacher-forced MSE (extensions.one_step_loss) and/or Semigroup-JEPA's rollout loss (extensions.rollout_loss)
              SIGReg     -- on the latents, or TC-SIGReg on their window-centred version (extensions.tc_sigreg)
              action     -- Delta-JEPA's action decoder (extensions.delta_jepa)
+             grid       -- the patch world model's rollout of the grid of patch tokens (extensions.patch_joint)
            Logs every term each training step, and world-model metrics once per val epoch.
   RETURNS: {"loss", one entry per term} -- spt backprops on "loss".
   """
@@ -452,7 +453,13 @@ def lewm_forward(self, batch, stage, cfg, ):
   history_size = cfg.wm.history_size
 
   # ViT treats all frames as independent images - the encoder never sees context, the predictor does
-  output = self.model.encode(batch)  # JEPA.encode flattens [B,T,...] -> [B*T,...], runs the ViT + projector, reshapes back. Adds "emb" (state latents) and "act_emb" (action latents) to the dict.
+  if extensions.patch_joint:  # as JEPA.encode, but the same pass also returns the patch tokens of the grid predictor's layer (the grid, below)
+    windows_count, frames = batch["pixels"].shape[:2]
+    encoded = self.model.encoder(batch["pixels"].flatten(0, 1).float(), interpolate_pos_encoding=True, output_hidden_states=True) # one ViT pass over all B × T frames as independent images ([B·T, 3, 224, 224]), outputs both: tokens after layer 12 and the tokens after every single layer for layer 6
+    output = {"emb": self.model.projector(encoded.last_hidden_state[:, 0]).unflatten(0, (windows_count, frames)), "act_emb": self.model.action_encoder(batch["action"])}  # computing the CLS token and the moves of all frames # Inspect this!!!
+    patch_tokens = encoded.hidden_states[self.model.grid_predictor.layer][:, 1:]  # [B * T, 256, 192], without the CLS token
+  else:
+    output = self.model.encode(batch)  # JEPA.encode flattens [B,T,...] -> [B*T,...], runs the ViT + projector, reshapes back. Adds "emb" (state latents) and "act_emb" (action latents) to the dict.
   embeddings = output["emb"]  # z0..z(T-1)   [B, T, 192]
   action_embeddings = output["act_emb"]  # e(a0)..e(a(T-1))  [B, T, 192]
   terms = {}  # every loss term: logged name -> (weight in the total loss, value)
@@ -477,6 +484,29 @@ def lewm_forward(self, batch, stage, cfg, ):
       predictions = self.model.predict_rollout(embeddings[:, context - real:context], action_embeddings[:, context - real:context + num_preds - 1], history_size)  # [B, K, 192]
       step_errors[real] = (predictions - targets).pow(2).mean(dim=(0, 2))  # targets NOT detached, as before and as in the paper
     terms["rollout_pred_loss"] = (cfg.loss.rollout.weight, sum((weights / weights.sum() * errors).sum() for errors in step_errors.values()) / context)  # normalized, so the loss keeps the scale of a single-step MSE
+
+  # --- grid: the patch world model ---
+  if extensions.patch_joint:
+    # The grid loss (logged as patch_loss) trains the grid predictor, the world model the planner uses. From the last real frame's grid it
+    # imagines the next K grids along the moves taken, each step from its own previous prediction (as in planning), and is graded against the
+    # encoder's real grids of those frames. Grids and moves are detached, so this loss trains the grid predictor only; the encoder learns from
+    # the CLS losses above (letting the grid loss train the encoder made every place encode the player and lost the local detail: E1-E4).
+    grid_predictor, start, grid_steps = self.model.grid_predictor, cfg.loss.rollout.context - 1, cfg.wm.num_preds  # start: the last real frame (2); grid_steps: K (5)
+    if self.training:  # The CLS losses keep changing the encoder, so the size of its layer-6 tokens drifts, to keep the mean/std accurate: moving averages, 1% per step
+      with torch.no_grad():
+        raw = grid_predictor.stack(patch_tokens.detach()) * grid_predictor.std + grid_predictor.mean  # the stacked tokens before normalisation  [B * T, 64, 768]
+        momentum = 1.0 if self.global_step == 0 else cfg.patch.stats_momentum
+        grid_predictor.mean.lerp_(raw.mean(dim=(0, 1)).float(), momentum)
+        grid_predictor.std.lerp_(raw.std(dim=(0, 1)).float().clamp(min=1e-3), momentum)
+    grids = grid_predictor.stack(patch_tokens.detach()).unflatten(0, embeddings.shape[:2])  # the grids of all frames, cut off from the encoder  [B, T, 64, 768]
+    if self.training:  # how often each place changes from one frame to the next (the planner turns down clocks such as the step bar), G-scratch's grid stays local: a far place changes by only 0.01 of its spread per move
+      with torch.no_grad():
+        grid_predictor.change_rate.lerp_(((grids[:, 1:] - grids[:, :-1]).float().square().mean(dim=-1) > 1e-2).float().mean(dim=(0, 1)), cfg.patch.stats_momentum)
+    imagined_grids = self.model.rollout_grid(grids[:, start:start + 1], action_embeddings[:, start:start + grid_steps].detach(), grid_predictor.num_frames)  # imagined frames start+1 .. start+K  [B, K, 64, 768]
+    grid_targets = grids[:, start + 1:start + 1 + grid_steps]  # the real grids of those frames  [B, K, 64, 768]
+    grid_errors = (imagined_grids.float() - grid_targets.float()).pow(2).mean(dim=(0, 2, 3))  # squared error per step, over windows, places and numbers  [K]
+    discount = cfg.loss.rollout.discount ** torch.arange(grid_steps, device=embeddings.device, dtype=torch.float32) # 0.95 discount
+    terms["patch_loss"] = (cfg.loss.patch.weight, (discount / discount.sum() * grid_errors).sum())  # the grid loss
 
   # --- SIGReg: anti-collapse ---
   sigreg_input = embeddings  # [B, T, D]; LeWM: SIGReg on the embeddings themselves
@@ -517,6 +547,16 @@ def lewm_forward(self, batch, stage, cfg, ):
     if extensions.delta_jepa:
       valid = action_targets >= 0  # entries the action loss was computed on (everything but the end-of-episode action)
       metrics["action_accuracy"] = (action_logits.argmax(dim=-1) == action_targets)[valid].float().mean()  # share of transitions whose action is recovered from the latent difference; 1/7 = chance
+    if extensions.patch_joint:  # per step the grid error relative to "nothing changes" (copying the last real frame's grid), over all tokens and over the tokens that change
+      stay = (grid_targets.float() - grids[:, start:start + 1].float()).pow(2)  # [B, K, 64, 768]
+      changes = stay.mean(dim=-1) > 1e-2  # [B, K, 64]: the tokens that change
+      token_errors = (imagined_grids.float() - grid_targets.float()).pow(2).mean(dim=-1)  # [B, K, 64]
+      metrics["grid_change_share"] = changes.float().mean()  # collapse detector: how much of the grid still changes within a window (a grid made static to be trivially predictable shows here first)
+      metrics["grid_change_size"] = stay.mean()  # the average size of the changes,if it shrinks while the game obviously still changes, the encoder's middle layers are losing detail
+      for k in range(grid_steps):
+        metrics[f"patch_k{k + 1}"] = grid_errors[k] / stay[:, k].mean().clamp(min=1e-8)
+        if changes[:, k].any():
+          metrics[f"patch_changed_k{k + 1}"] = token_errors[:, k][changes[:, k]].mean() / stay[:, k].mean(dim=-1)[changes[:, k]].mean().clamp(min=1e-8)
     self.log_dict({"val/loss": loss.detach(), **{f"val/{name}": value.detach() for name, (_, value) in terms.items()}, **{f"val/{name}": value for name, value in metrics.items()}, }, on_step=False, on_epoch=True, batch_size=embeddings.shape[0], sync_dist=True, )  # on_epoch=True -> Lightning averages each metric over the whole val set before logging
   return {"loss": loss, **{name: value for name, (_, value) in terms.items()}}
 
@@ -527,6 +567,8 @@ def main(cfg: DictConfig) -> None:
     raise ValueError("No training experiment selected. Use --config-name train/arc_lewm.")
   if not (cfg.extensions.one_step_loss or cfg.extensions.rollout_loss):
     raise ValueError("Switch on extensions.one_step_loss and/or extensions.rollout_loss: without a prediction loss the predictor is not trained")
+  if cfg.extensions.patch_joint and not cfg.extensions.rollout_loss:
+    raise ValueError("extensions.patch_joint imagines the grid over the rollout loss's window (loss.rollout.context + wm.num_preds frames): switch on extensions.rollout_loss")
 
   dataset = build_dataset(cfg)
 
@@ -540,6 +582,9 @@ def main(cfg: DictConfig) -> None:
   if not cfg.extensions.delta_jepa:  # the action decoder only exists for Delta-JEPA; dropping it keeps model_config.json (used by planning and PPO) true to the trained model
     with open_dict(cfg):
       cfg.model.pop("action_decoder", None)
+  if not cfg.extensions.patch_joint:  # the grid predictor only exists for the patch world model, for the same reason
+    with open_dict(cfg):
+      cfg.model.pop("grid_predictor", None)
   model = hydra.utils.instantiate(cfg.model, )
 
   init_weights = cfg.get("init_weights")
