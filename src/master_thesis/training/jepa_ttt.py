@@ -10,8 +10,9 @@ As in the paper (Algorithm 1, Eq. 4, Table 2), only the predictor side learns, w
                which the predictor holds. With 4 actions the action encoder is a table of 4 vectors that every
                prediction depends on, so a few windows of one level would shift all predictions at once.
   frozen       the encoder and its projector, so the latents of states and goals that the planner compares do not move;
-               nothing can collapse, so SIGReg / TC-SIGReg are not needed (encoder-TTT is a later experiment). Delta-JEPA's
-               action loss is left out too: it trains the action decoder on the frozen encoder's latents, unused in planning.
+               nothing can collapse, so SIGReg / TC-SIGReg are not needed. (Training the encoder too is the regular training,
+               training/lewm.py, continued on the level's moves.) Delta-JEPA's action loss is left out too: it trains the
+               action decoder on the frozen encoder's latents, unused in planning.
   loss         the run's own prediction loss (prediction_objective), as the paper keeps its pretraining loss (LeWM's
                one-step loss, Eq. 4): one-step teacher-forced for runs trained with it, the Semigroup rollout loss (from
                1 .. context real frames, num_preds steps, discount) for runs trained with that, both if both. A run would
@@ -27,6 +28,15 @@ As in the paper (Algorithm 1, Eq. 4, Table 2), only the predictor side learns, w
                most of the gain in the paper); the next level gets a new TestTimeTrainer
 The trained checkpoint is never changed: the trainer adapts its own copy (TestTimeTrainer.model), which the planner uses
 instead. Actions are stored by their ARC id only (ls20 has no clicks).
+
+Grid models (the patch world model, extensions.patch_joint) adapt only the grid predictor, the one model their planner imagines with:
+  loss         the run's grid loss: from the grid of a window's last real frame (frame 2) the grid predictor imagines the next 5
+               grids along the moves taken, each from its own previous one, graded against the frozen encoder's real grids
+               (step k weighted by 0.95^(k-1)), as training/lewm.py computes it
+  not trained  the latent predictor and pred_proj: with the encoder frozen they only predict latents, which the grid planner never
+               reads, so training them would cost compute and change nothing it does. The action encoder neither: the grid loss
+               never trained it (the moves are detached in training)
+  fixed        the grid's normalisation (mean, std) and change_rate, so grids and the planner's steady weights stay as in training
 """
 
 from __future__ import annotations
@@ -44,8 +54,10 @@ def prediction_objective(train_config) -> dict:
   GETS:    train_config -- path of a run's train_config.yaml, as training/lewm.py saves it.
   DOES:    reads which prediction losses the run was trained with (extensions.one_step_loss / rollout_loss) and their
            settings (loss.one_step, loss.rollout, wm). Runs from before the extensions block used the one-step loss; runs
-           from before 24.10.26 have no loss.rollout.context and started their rollout from 1 real frame.
-  RETURNS: {"history_size": int, "one_step": its weight or None, "rollout": {"weight", "context", "num_preds", "discount"} or None}
+           from before 24.10.26 have no loss.rollout.context and started their rollout from 1 real frame. Grid models
+           (extensions.patch_joint) also had the grid loss (loss.patch.weight).
+  RETURNS: {"history_size": int, "one_step": its weight or None, "rollout": {"weight", "context", "num_preds", "discount"} or None,
+            "grid": {"weight"} or None}
   """
   from omegaconf import OmegaConf
 
@@ -55,7 +67,8 @@ def prediction_objective(train_config) -> dict:
   return {"history_size": int(config.wm.history_size),
           "one_step": float(select("loss.one_step.weight", 1.0)) if bool(select("extensions.one_step_loss", True)) else None,
           "rollout": {"weight": float(config.loss.rollout.weight), "context": int(select("loss.rollout.context", 1)), "num_preds": int(config.wm.num_preds),
-                      "discount": float(config.loss.rollout.discount)} if rollout else None}
+                      "discount": float(config.loss.rollout.discount)} if rollout else None,
+          "grid": {"weight": float(select("loss.patch.weight", 1.0))} if bool(select("extensions.patch_joint", False)) else None}  # grid models: the weight of their grid loss (patch_loss)
 
 
 class TestTimeTrainer:
@@ -63,12 +76,13 @@ class TestTimeTrainer:
   GETS:    model     -- a trained JEPA; it stays untouched, the trainer adapts its own copy.
            img_size  -- the encoder's image size (train_config img_size, 224).
            objective -- the run's prediction losses, from prediction_objective(train_config).
-           train_action_encoder -- also train the action encoder, as the paper does (default off, see the module docstring).
+           train_action_encoder -- also train the action encoder, as the paper does (default off, see the module docstring;
+                                   no effect on grid models).
            lr, weight_decay, batch, clip -- the paper's Table 2.
            seed      -- for drawing the training windows.
-  DOES:    observe() encodes every played frame once with the frozen encoder and stores it with the action taken;
-           update() takes one AdamW step of the run's prediction loss on a random batch of windows from everything
-           stored so far.
+  DOES:    observe() encodes every played frame once with the frozen encoder (its latent; grid models: its grid) and stores
+           it with the action taken; update() takes one AdamW step of the run's prediction loss (grid models: its grid loss)
+           on a random batch of windows from everything stored so far.
   RETURNS: (object) .model   -- the adapted copy, for the planner.
                     .frames  -- frames per training window.
                     .windows -- (piece, first frame) of every training window stored so far.
@@ -80,7 +94,10 @@ class TestTimeTrainer:
       raise ValueError("the objective has no prediction loss")
     self.model = copy.deepcopy(model).eval()  # eval mode for good: dropout off, BatchNorm statistics fixed (the paper: trainable modules run in eval mode)
     self.model.requires_grad_(False)
-    trainable = [self.model.predictor, self.model.pred_proj] + ([self.model.action_encoder] if train_action_encoder else [])  # encoder and projector always stay frozen
+    if objective["grid"] is not None:  # grid models: only the grid predictor, the one the planner imagines with (module docstring)
+      trainable = [self.model.grid_predictor]
+    else:  # encoder and projector always stay frozen
+      trainable = [self.model.predictor, self.model.pred_proj] + ([self.model.action_encoder] if train_action_encoder else [])
     for module in trainable:
       module.requires_grad_(True)
     self.parameters = [parameter for module in trainable for parameter in module.parameters()]
@@ -91,14 +108,17 @@ class TestTimeTrainer:
     rollout = objective["rollout"]
     self.frames = max(objective["history_size"] + 1 if objective["one_step"] is not None else 0, rollout["context"] + rollout["num_preds"] if rollout else 0)  # as training/lewm.py build_dataset: 4 for the one-step loss, 8 for the rollout loss
     self.generator = torch.Generator().manual_seed(seed)
-    self.pieces = []  # one entry per continuous piece of play: {"latents": the latent of every frame, "actions": the action id taken in each frame but the last}
+    self.pieces = []  # one entry per continuous piece of play: {"states": every frame encoded (latent, or grid for grid models), "actions": the action id taken in each frame but the last}
     self.windows = []  # (piece, first frame) of every training window: `frames` frames in a row of one piece
     self.losses = []
 
   @torch.no_grad()
   def encode(self, grid):
-    """One grid [4096] or [64, 64] -> its latent [192] from the frozen encoder. Each frame is encoded once: the encoder never changes."""
+    """One grid [4096] or [64, 64] -> its latent [192] (grid models: its normalised grid [64, 768]) from the frozen encoder.
+    Each frame is encoded once: the encoder never changes."""
     pixels = self.to_pixels(torch.as_tensor(np.asarray(grid).reshape(1, -1), device=self.device))  # [1, 3, img, img]
+    if self.objective["grid"] is not None:
+      return self.model.encode_grid(pixels)[0]  # grid models: the grid of layer-6 patch tokens, 2 x 2 stacked and normalised, as the planner sees it
     return self.model.encode({"pixels": pixels[:, None]})["emb"][0, 0]  # the encoder expects a time axis: here one frame
 
   def observe(self, grid, action: int, next_grid, new_attempt: bool = False):
@@ -109,16 +129,16 @@ class TestTimeTrainer:
              new_attempt -- True for the first move after a jump: a new attempt at the level, a task started from a
                             replayed state. Starts a new piece, so no window spans the jump. (A lost life is a real
                             transition of the game and stays inside the piece.)
-    DOES:    stores the latent of next_grid (and of grid when a piece starts) and the action; every frame that completes
-             `frames` frames of its piece adds one training window.
+    DOES:    stores next_grid encoded (and grid when a piece starts) and the action; every frame that completes `frames`
+             frames of its piece adds one training window.
     """
     if new_attempt or not self.pieces:
-      self.pieces.append({"latents": [self.encode(grid)], "actions": []})
+      self.pieces.append({"states": [self.encode(grid)], "actions": []})
     piece = self.pieces[-1]
     piece["actions"].append(int(action))
-    piece["latents"].append(self.encode(next_grid))
-    if len(piece["latents"]) >= self.frames:  # the newest `frames` frames form a window
-      self.windows.append((len(self.pieces) - 1, len(piece["latents"]) - self.frames))
+    piece["states"].append(self.encode(next_grid))
+    if len(piece["states"]) >= self.frames:  # the newest `frames` frames form a window
+      self.windows.append((len(self.pieces) - 1, len(piece["states"]) - self.frames))
 
   def update(self):
     """
@@ -129,20 +149,28 @@ class TestTimeTrainer:
                rollout   from the last 1, 2, ..., context real frames before the targets, the predictor imagines num_preds
                          steps feeding back its own predictions; step k is weighted by discount^(k-1), averaged over the
                          start lengths
+               grid      grid models only, instead of the two above: the grid predictor imagines num_preds grids from the
+                         last real frame's grid, step k weighted by discount^(k-1) (module docstring)
              Nothing happens until `batch` windows exist.
     RETURNS: the loss of this step, or None when there are not enough windows yet.
     """
     if len(self.windows) < self.batch:
       return None
     chosen = [self.windows[index] for index in torch.randperm(len(self.windows), generator=self.generator)[:self.batch].tolist()]
-    latents = torch.stack([torch.stack(self.pieces[piece]["latents"][first:first + self.frames]) for piece, first in chosen])  # z_0 .. z_(frames-1) of every window  [B, frames, 192]
+    latents = torch.stack([torch.stack(self.pieces[piece]["states"][first:first + self.frames]) for piece, first in chosen])  # z_0 .. z_(frames-1) of every window  [B, frames, 192] (grid models: their grids  [B, frames, 64, 768])
     ids = torch.tensor([self.pieces[piece]["actions"][first:first + self.frames - 1] for piece, first in chosen], dtype=torch.float32)  # the action taken in each frame but the last  [B, frames - 1]
     actions = self.model.action_encoder(self.encode_action(torch.stack([ids, -torch.ones_like(ids), -torch.ones_like(ids)], dim=-1)).to(self.device))  # [id, x, y] -> LeWM's 9 numbers -> action latents  [B, frames - 1, 192]
     history_size, loss = self.objective["history_size"], 0.0
-    if self.objective["one_step"] is not None:
+    if self.objective["grid"] is not None:  # grid models: the grid loss alone, as training/lewm.py computes it (patch_loss)
+      grids, start, steps, discount = latents, self.objective["rollout"]["context"] - 1, self.objective["rollout"]["num_preds"], self.objective["rollout"]["discount"]  # start: the last real frame (2); steps: 5
+      imagined = self.model.rollout_grid(grids[:, start:start + 1], actions[:, start:start + steps], self.model.grid_predictor.num_frames)  # from frame 2's real grid, the grids of frames 3 .. 7 along the moves taken, each from the previous imagined one  [B, 5, 64, 768]
+      errors = (imagined - grids[:, start + 1:start + 1 + steps]).pow(2).mean(dim=(0, 2, 3))  # squared error per step against the frozen encoder's real grids, averaged over windows, places and numbers  [5]
+      weights = discount ** torch.arange(steps, device=self.device, dtype=torch.float32)  # 1, 0.95, 0.95², ...: later steps count a little less
+      loss = self.objective["grid"]["weight"] * (weights / weights.sum() * errors).sum()
+    if self.objective["one_step"] is not None and self.objective["grid"] is None:
       predictions = self.model.predict(latents[:, :history_size], actions[:, :history_size])  # position j predicts z_(j+1) from the real z_0 .. z_j
       loss = loss + self.objective["one_step"] * (predictions - latents[:, 1:history_size + 1]).pow(2).mean()  # squared error averaged over windows, positions and the 192 numbers
-    if self.objective["rollout"] is not None:
+    if self.objective["rollout"] is not None and self.objective["grid"] is None:
       context, num_preds, discount = (self.objective["rollout"][key] for key in ("context", "num_preds", "discount"))
       targets = latents[:, context:context + num_preds]  # the same num_preds targets for every start length  [B, num_preds, 192]
       weights = discount ** torch.arange(num_preds, device=self.device, dtype=torch.float32)  # discount^(k-1)
