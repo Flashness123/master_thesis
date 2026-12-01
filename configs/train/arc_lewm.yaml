@@ -14,6 +14,8 @@ hydra:
     dir: .  # no outputs/<date>/<time>/ folder
 seed: 3072
 checkpoint_every_steps: 10000  # save checkpoints/step<N>.ckpt (full state) + weights_step<N>.pt; null = only the final weights
+schedule_steps: null  # length of the learning-rate schedule in optimizer steps; null = trainer.max_steps. Longer: the run stops at trainer.max_steps and can be continued on the same schedule (resume_from)
+resume_from: null  # absolute path to a full checkpoint (checkpoints/step<N>.ckpt) to continue from: weights, optimizer, learning-rate schedule and step counter
 
 planning:  # evaluate in the real ARC game during training along human solutions (PlanningEvaluation in training/lewm.py): planning/*, waypoints/*, next_state/*; every_steps: null = off
   every_steps: null

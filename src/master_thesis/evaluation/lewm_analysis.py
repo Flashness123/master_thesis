@@ -299,14 +299,25 @@ def load_checkpoint(checkpoint: str, device: str):
   from hydra.utils import instantiate
   from omegaconf import OmegaConf
 
-  weights_file = Path(checkpoint) if Path(checkpoint).is_absolute() else model_dir("lewm", ".") / checkpoint
-  folder = next(parent for parent in weights_file.resolve().parents if (parent / "model_config.json").exists())  # the run folder
-  run, weights = folder.name, weights_file.resolve().relative_to(folder).as_posix()
-  model = instantiate(json.loads((folder / "model_config.json").read_text(encoding="utf-8")))
-  model.load_state_dict(torch.load(weights_file, map_location="cpu", weights_only=True), strict=True)
-  model.to(device).eval()
+  weights_file = Path(checkpoint) if Path(checkpoint).is_absolute() else model_dir("lewm", ".") / checkpoint  # a short name like "<run>/weights.pt" is looked up in models/lewm/
+  # the run folder: the nearest folder above the weights file that holds model_config.json (so checkpoints/weights_step30000.pt works too)
+  folder = next(parent for parent in weights_file.resolve().parents if (parent / "model_config.json").exists())
+  run, weights = folder.name, weights_file.resolve().relative_to(folder).as_posix()  # e.g. "ls20_gscratch_nograd_30k_1126-2215" and "checkpoints/weights_step30000.pt"
+  model_config = json.loads((folder / "model_config.json").read_text(encoding="utf-8"))  # the model's architecture, written by training/lewm.py when the run started
+  # Runs trained on the self-play-agent branch (G-scratch, the diversity models) saved three more settings in their grid predictor, from the
+  # variants tried there (a latent token next to the grid, conditioning on the latent, local mixing on or off). main only has the grid-only
+  # predictor with local mixing, so those settings must say exactly that; then they are dropped, because main's GridPredictor does not take
+  # them. Other variants (and Stage A's patch_predictor) only load on the branch.
+  grid = model_config.get("grid_predictor")
+  if grid:
+    old = {name: grid.pop(name) for name in ("global_token", "condition_on_latent", "local_mixing") if name in grid}
+    if old.get("global_token", False) or old.get("condition_on_latent", False) or not old.get("local_mixing", True):
+      raise ValueError(f"{run}: not the grid-only grid predictor with local mixing; load it on the self-play-agent branch")
+  model = instantiate(model_config)  # Hydra builds the model from the architecture: the same classes and sizes as in training, with fresh weights
+  model.load_state_dict(torch.load(weights_file, map_location="cpu", weights_only=True), strict=True)  # then the trained weights; strict: every name and shape must match, so a wrong architecture fails here
+  model.to(device).eval()  # onto the GPU / CPU, and evaluation mode (no dropout, BatchNorm uses its saved statistics)
 
-  config = OmegaConf.load(folder / "train_config.yaml")
+  config = OmegaConf.load(folder / "train_config.yaml")  # how the run was trained: from it, what the evaluations need to know about the model
   history_size = int(config.wm.history_size)
   rollout_loss = bool(OmegaConf.select(config, "extensions.rollout_loss", default=False))  # older runs have no extensions block: they used the one-step loss
   info = {"id": run if weights == "weights.pt" else f"{run}__{Path(weights).with_suffix('').as_posix().replace('/', '_')}", "run": run, "weights": weights,
@@ -732,19 +743,38 @@ class ExhaustivePlanner:
   so this only works for few actions and short horizons.
   Equal costs (e.g. sequences that differ only after their closest approach to the goal) go to the sequence that ends
   closer to the goal, then to the first one in the enumeration.
+  How far an imagined state is from the goal (parameters.distance):
+    "latent"  the squared difference between the imagined state latent z and the goal frame's z (as CemPlanner).
+    "grid"    for the patch world model (a run trained with extensions.patch_joint). The current frame and the goal frame are
+              turned into grids (64 places, 768 numbers each). For every plan the grid predictor imagines the grid after move 1,
+              2, ..., 5. An imagined grid's distance to the goal grid: for each place the squared difference of its 768 numbers,
+              added up over the 64 places. A place that already looks like the goal's adds about 0; a place that differs (the
+              player not there yet, the key in the wrong look) adds a lot.
+  With "grid", parameters.patch_tokens decides how much each place counts:
+    "all"     every place counts the same.
+    "steady"  a place counts 1 - change_rate, how often that place changed from one move to the next in training. The step bar
+              shrinks with every move, so it never matches the goal's bar and adds a big difference to every plan alike; with
+              "steady" it counts almost nothing, and the places that only change when something happens decide.
   """
 
   def __init__(self, model, img_size: int, goal_grid, parameters):
     from master_thesis.training.lewm import ArcGridToPixels
 
     self.model, self.device, self.cost_on = model, parameters.device, parameters.cost_on
+    self.distance = getattr(parameters, "distance", "latent")  # how the distance to the goal is measured: "latent" (the CLS latent z, as before) or "grid" (the patch world model); callers that don't say get "latent"
+    self.patch_tokens = getattr(parameters, "patch_tokens", "all")  # only for "grid": "all" = every place counts the same, "steady" = places that change on every move (the step bar) count almost nothing
+    if self.distance == "grid" and getattr(model, "grid_predictor", None) is None:  # the grid distance needs a grid predictor; an S+D+T model has none
+      raise ValueError("distance 'grid' needs a model trained with extensions.patch_joint (model.grid_predictor)")
     self.replan_every = min(parameters.replan_every, parameters.horizon)
     self.to_pixels = ArcGridToPixels(img_size)
     self.goal = self.pixels(goal_grid)
+    if self.distance == "grid":  # the goal frame's grid [64, 768]; computed once here, because a planner is made per waypoint and its goal never changes
+      with torch.no_grad():
+        self.goal_grid = model.encode_grid(self.goal[0])[0]
     self.dummy_action = torch.zeros(1, 1, ACTION_DIM, device=parameters.device)  # JEPA.get_cost needs an action entry; the imagined plans replace it
     self.queue = []  # the actions of the current plan still to play
-    self.sequences = torch.tensor(list(itertools.product(range(len(ACTIONS)), repeat=parameters.horizon)), device=parameters.device)  # every sequence of moves 0-3  [4^horizon, horizon]
-    self.candidates = torch.nn.functional.pad(torch.nn.functional.one_hot(self.sequences, len(ACTIONS)).float(), (0, ACTION_DIM - len(ACTIONS)))[None]  # as LeWM's 9 numbers per move  [1, 4^horizon, horizon, 9]
+    self.sequences = torch.tensor(list(itertools.product(range(len(ACTIONS)), repeat=parameters.horizon)), device=parameters.device)  # all plans: every combination of 5 moves out of the 4 (numbered 0-3 here), 4^5 = 1,024 rows: [0,0,0,0,0], [0,0,0,0,1], ..., [3,3,3,3,3]  [1024, 5]
+    self.candidates = torch.nn.functional.pad(torch.nn.functional.one_hot(self.sequences, len(ACTIONS)).float(), (0, ACTION_DIM - len(ACTIONS)))[None] # the same plans in the form the action encoder reads: each move as LeWM's 9 numbers (one-hot over the 7 action types, then a click's x and y, here 0)  [1, 1024, 5, 9]
 
   def pixels(self, grid):
     return self.to_pixels(torch.as_tensor(np.asarray(grid).reshape(1, -1), device=self.device))[None]  # with a batch and a time axis of 1
@@ -754,13 +784,35 @@ class ExhaustivePlanner:
     """Return the next action (1-4) for the current grid; make a new plan when the old one is used up."""
     if not self.queue:
       count = len(self.sequences)
-      info = {name: value.unsqueeze(1).expand(1, count, *value.shape[1:]) for name, value in (("pixels", self.pixels(grid)), ("goal", self.goal), ("action", self.dummy_action))}  # the same start for every sequence, as CategoricalCEMSolver passes it
-      self.model.get_cost(info, self.candidates)  # imagines every sequence at once; fills info["predicted_emb"] and info["goal_emb"]
-      distance = (info["predicted_emb"][:, :, 1:] - info["goal_emb"][:, None, -1:]).square().sum(dim=-1)[0]  # distance to the goal after move 1, 2, ...  [4^horizon, horizon]
-      cost = distance.min(dim=-1).values if self.cost_on == "path" else distance[:, -1]
-      by_end = torch.argsort(distance[:, -1], stable=True)  # equal costs go to the sequence that ends closer to the goal, then to the first one
+      if self.distance == "grid":  # patch world model: imagine all 1,024 plans on the grid
+        start = self.model.encode_grid(self.pixels(grid)[0])  # the grid of the frame we are in now: 64 places x 768 numbers  [1, 64, 768]
+        actions = self.model.action_encoder(self.candidates[0])  # every plan as 5 action latents, one per move  [1024, 5, 192]
+        # the grid predictor imagines all plans at once, each starting from the same current grid and feeding its own prediction back in after
+        # every move -> for every plan the grid after move 1, 2, 3, 4, 5  [1024, 5, 64, 768]
+        imagined = self.model.rollout_grid(start[:, None].expand(count, -1, -1, -1), actions)
+        change_rate = self.model.grid_predictor.change_rate  # per place: how often it changed from one move to the next in training (step bar ~1, walls ~0)  [64]
+        weight = 1 - change_rate if self.patch_tokens == "steady" else torch.ones_like(change_rate)  # how much each place counts in the distance  [64]
+        # how far each imagined grid is from the goal grid: per place the squared difference of its 768 numbers, times the place's weight,
+        # added up over the 64 places -> for every plan its distance to the goal after move 1, 2, ..., 5  [1024, 5]
+        grid_distance = ((imagined - self.goal_grid).square().sum(dim=-1) * weight).sum(dim=-1)
+        # how big one move usually is on the grid: the distance between every imagined grid and the one before it (all 1,024 x 5 imagined moves),
+        # and of those the median, leaving out the moves that change almost nothing (walking into a wall)
+        grid_moves = ((torch.cat([start[:, None].expand(count, -1, -1, -1), imagined], dim=1).diff(dim=1).square().sum(dim=-1)) * weight).sum(dim=-1).flatten()
+        one_move = grid_moves[grid_moves > 1e-3 * grid_moves.max()].median()
+        # every distance in moves ("this plan comes within 2.1 moves of the goal"). Dividing all plans by the same number cannot make one plan
+        # better than another, except between plans whose costs differ only by rounding noise in the last digits (plans that share their first
+        # moves). The branch that produced the paper's numbers divides, and without it the planner chose a different plan in 1 of 8 checks
+        distance = grid_distance / one_move.clamp(min=1e-8)
+      else:
+        info = {name: value.unsqueeze(1).expand(1, count, *value.shape[1:]) for name, value in (("pixels", self.pixels(grid)), ("goal", self.goal), ("action", self.dummy_action))}  # the same start for every sequence, as CategoricalCEMSolver passes it
+        self.model.get_cost(info, self.candidates)  # imagines every sequence at once; fills info["predicted_emb"] and info["goal_emb"]
+        distance = (info["predicted_emb"][:, :, 1:] - info["goal_emb"][:, None, -1:]).square().sum(dim=-1)[0]  # distance to the goal after move 1, 2, ...  [4^horizon, horizon]
+      cost = distance.min(dim=-1).values if self.cost_on == "path" else distance[:, -1]  # each plan's cost: its closest approach to the goal over the 5 moves ("path"), or where it ends ("end")  [1024]
+      # the cheapest plan wins; among plans with exactly the same cost, the one that ends closer to the goal, then the first in the list. Done with
+      # two sorts: first all plans by where they end, then that order by cost with a stable sort, which keeps the end order among equal costs
+      by_end = torch.argsort(distance[:, -1], stable=True)
       best = by_end[torch.argsort(cost[by_end], stable=True)[0]]
-      self.queue = [int(action) + 1 for action in self.sequences[best, :self.replan_every]]  # moves 0-3 -> ACTION1-4
+      self.queue = [int(action) + 1 for action in self.sequences[best, :self.replan_every]]  # play the winner's first 5 moves (replan_every), then plan again; moves 0-3 here are the game's ACTION1-4
     return self.queue.pop(0)
 
 

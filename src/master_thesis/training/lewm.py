@@ -20,7 +20,7 @@ from master_thesis.models.lewm import SIGReg
 from master_thesis.paths import model_dir, stablewm_home, timestamp
 from lightning.pytorch.callbacks import Callback
 from lightning.pytorch.loggers import TensorBoardLogger
-from master_thesis.evaluation.world_model_metrics import world_model_metrics
+from master_thesis.evaluation.world_model_metrics import grid_metrics, world_model_metrics
 
 
 class PlanningEvaluation(Callback):
@@ -547,16 +547,8 @@ def lewm_forward(self, batch, stage, cfg, ):
     if extensions.delta_jepa:
       valid = action_targets >= 0  # entries the action loss was computed on (everything but the end-of-episode action)
       metrics["action_accuracy"] = (action_logits.argmax(dim=-1) == action_targets)[valid].float().mean()  # share of transitions whose action is recovered from the latent difference; 1/7 = chance
-    if extensions.patch_joint:  # per step the grid error relative to "nothing changes" (copying the last real frame's grid), over all tokens and over the tokens that change
-      stay = (grid_targets.float() - grids[:, start:start + 1].float()).pow(2)  # [B, K, 64, 768]
-      changes = stay.mean(dim=-1) > 1e-2  # [B, K, 64]: the tokens that change
-      token_errors = (imagined_grids.float() - grid_targets.float()).pow(2).mean(dim=-1)  # [B, K, 64]
-      metrics["grid_change_share"] = changes.float().mean()  # collapse detector: how much of the grid still changes within a window (a grid made static to be trivially predictable shows here first)
-      metrics["grid_change_size"] = stay.mean()  # the average size of the changes,if it shrinks while the game obviously still changes, the encoder's middle layers are losing detail
-      for k in range(grid_steps):
-        metrics[f"patch_k{k + 1}"] = grid_errors[k] / stay[:, k].mean().clamp(min=1e-8)
-        if changes[:, k].any():
-          metrics[f"patch_changed_k{k + 1}"] = token_errors[:, k][changes[:, k]].mean() / stay[:, k].mean(dim=-1)[changes[:, k]].mean().clamp(min=1e-8)
+    if extensions.patch_joint:  # per step the grid error relative to "nothing changes", over all places and the changing ones, and the collapse detectors
+      metrics.update(grid_metrics(grids[:, start], imagined_grids, grid_targets))
     self.log_dict({"val/loss": loss.detach(), **{f"val/{name}": value.detach() for name, (_, value) in terms.items()}, **{f"val/{name}": value for name, value in metrics.items()}, }, on_step=False, on_epoch=True, batch_size=embeddings.shape[0], sync_dist=True, )  # on_epoch=True -> Lightning averages each metric over the whole val set before logging
   return {"loss": loss, **{name: value for name, (_, value) in terms.items()}}
 
@@ -604,6 +596,7 @@ def main(cfg: DictConfig) -> None:
 
   max_steps = cfg.trainer.get("max_steps") or -1  # if set (> 0), the run length is given in optimizer steps (use with trainer.max_epochs=-1)
   total_steps = max_steps if max_steps > 0 else cfg.trainer.max_epochs * len(train_loader)  # length of the learning-rate schedule
+  total_steps = cfg.get("schedule_steps") or total_steps  # a longer schedule than this run: it stops at trainer.max_steps and can be continued later (resume_from) on the same schedule
 
   if total_steps < 2:
     raise ValueError("LeWM training needs at least 2 optimizer steps "
@@ -651,7 +644,11 @@ def main(cfg: DictConfig) -> None:
   trainer = pl.Trainer(**cfg.trainer, default_root_dir=run_dir, logger=logger, callbacks=callbacks, )
   trainer.callbacks = [callback for callback in trainer.callbacks if type(callback).__name__ != "HardwareMonitor"]  # drop stable-pretraining's hardware/* curves (CPU, RAM, disk, network)
 
-  manager = spt.Manager(trainer=trainer, module=module, data=data_module, )
+  # resume_from: a full checkpoint (checkpoints/step<N>.ckpt) to continue from, with its optimizer, learning-rate schedule and step counter, in this
+  # new run folder; give the same schedule length as the run it continues (schedule_steps, or trainer.max_steps when that run had none) and a
+  # larger trainer.max_steps to train further
+  resume = cfg.get("resume_from")
+  manager = spt.Manager(trainer=trainer, module=module, data=data_module, ckpt_path=resume, weights_only=not resume, )
 
   manager()
 

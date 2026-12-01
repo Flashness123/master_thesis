@@ -30,6 +30,28 @@ def world_model_metrics(model, embeddings, context_embeddings, context_actions, 
 
 
 @torch.no_grad()
+def grid_metrics(start_grids, imagined_grids, grid_targets):
+  """
+  Runs on every validation batch during training (training/lewm.py). It imagines K moves ahead from the last real frame, as the planner does, each step is compared with simply keeping the start grid. 
+  Plus two numbers that would drop if the grid stopped changing (collapse).
+  start_grids    │ [B, 64, 768]    │ the grid of each window's last real frame, where the imagination starts
+  imagined_grids │ [B, K, 64, 768] │ the grids the grid predictor imagined from it, one per move
+  grid_targets   │ [B, K, 64, 768] │ the encoder's real grids of those frames
+  """
+  stay = (grid_targets.float() - start_grids[:, None].float()).pow(2)  # how wrong "nothing changes" would be: each real grid minus the start grid, squared, per number  [B, K, 64, 768]
+  changes = stay.mean(dim=-1) > 1e-2  # which places really changed since the start: mean squared change of their 768 numbers above 0.01  [B, K, 64]
+  errors = (imagined_grids.float() - grid_targets.float()).pow(2)  # how wrong the grid predictor is: imagined minus real, squared, per number  [B, K, 64, 768]
+  step_errors, place_errors = errors.mean(dim=(0, 2, 3)), errors.mean(dim=-1)  # its error per step, averaged over windows, places and numbers [K]; and per window, step and place [B, K, 64]
+  metrics = {"grid_change_share": changes.float().mean(),  # share of places that changed: if it falls toward 0, the grid stops changing and becomes trivially predictable (collapse)
+             "grid_change_size": stay.mean()}  # the average size of the changes: if it shrinks while the game obviously still changes, the encoder's middle layers are losing detail
+  for k in range(imagined_grids.shape[1]):  # for every step 1 .. K
+    metrics[f"patch_k{k + 1}"] = step_errors[k] / stay[:, k].mean().clamp(min=1e-8)  # predictor's error / error of "nothing changes" at this step: 1 = no better than doing nothing, 0 = perfect
+    if changes[:, k].any():  # the same, but only on the places that changed (the hard part: the unchanged places are easy to get right)
+      metrics[f"patch_changed_k{k + 1}"] = place_errors[:, k][changes[:, k]].mean() / stay[:, k].mean(dim=-1)[changes[:, k]].mean().clamp(min=1e-8)
+  return metrics
+
+
+@torch.no_grad()
 def next_state_metrics(model, states, actions, outcomes, goals):
   """
   Next-state prediction for EVERY action along recorded solutions; call with the model in eval mode.
