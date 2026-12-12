@@ -15,6 +15,7 @@ hydra:
 seed: 3072
 checkpoint_every_steps: 10000  # save checkpoints/step<N>.ckpt (full state) + weights_step<N>.pt; null = only the final weights
 schedule_steps: null  # length of the learning-rate schedule in optimizer steps; null = trainer.max_steps. Longer: the run stops at trainer.max_steps and can be continued on the same schedule (resume_from)
+distractor: null  # "tv": new random colours in every frame on the border pixels that never change in the data (distractor experiment); null = off
 resume_from: null  # absolute path to a full checkpoint (checkpoints/step<N>.ckpt) to continue from: weights, optimizer, learning-rate schedule and step counter
 
 planning:  # evaluate in the real ARC game during training along human solutions (PlanningEvaluation in training/lewm.py): planning/*, waypoints/*, next_state/*; every_steps: null = off
@@ -35,6 +36,10 @@ img_size: 224
 embed_dim: 192
 sampling:
   success_probability_sampling: 0.2
+  event_probability_sampling: null  # p in (0,1): within an episode, the share of draws from its windows with an event in their target frames (more places change than in
+                                    # a plain move of the level: refills, changers, the level ending); null = every window of an episode alike (all runs before 8 Dec 2026)
+  event_margin: 3  # an event: at least this many more of the 64 places change than in the level's median unblocked move. On the base episodes (8 Dec) 3 caught half of the
+                   # refill moves and 2% of plain moves; 2 caught two thirds and 9%, too many plain windows once a window has 5 target moves
 
 extensions:  # defaults = plain LeWM (one_step_loss only); switch on the additions from later papers (their settings are under loss.*)
   one_step_loss: true  # LeWM's own teacher-forced one-step prediction loss; can run alone, with rollout_loss, or be replaced by it (at least one of the two)
@@ -43,6 +48,13 @@ extensions:  # defaults = plain LeWM (one_step_loss only); switch on the additio
   delta_jepa: false  # Delta-JEPA (arXiv:2606.31232): an action decoder names the action from z_t+1 - z_t (adds model.action_decoder and loss.action)
   patch_joint: false  # the patch world model, with rollout_loss: model.grid_predictor learns to imagine the grid of the encoder's layer-6 patch tokens from the last real frame along the window's actions,
                       # reading the encoder without a gradient (adds loss.patch); the latent losses above stay as the encoder's teacher, the planner plans on the grid
+  change_head: false  # with rollout_loss: a head reads z_t and the latents imagined 1..K moves later and says per place of the 8 x 8 grid whether it changes in between
+                      # (targets from the window's frames; adds model.change_head and loss.change). The forward twin of delta_jepa: the latent must hold what decides which places change
+  grid_change: false  # with patch_joint: the grid predictor also says per place whether it changes in this move, from the REAL grid of the frame before, and this loss
+                      # trains the encoder too (adds loss.grid_change). Targets from the frames, so the encoder can't make it easy by flattening the grid (E1-E4's targets were its own tokens)
+  local_change: false  # with patch_joint: a small head shared by all places sees only one place's own two real tokens (frames t and t+1) and says whether the place
+                       # changed; trains the encoder (adds model.local_change_head and loss.local_change). The fallback for grid_change: no other place and no move
+                       # take part, so nothing rewards spreading the player into every place; it teaches what changes where, not the consequences of moves
 
 patch:  # extensions.patch_joint
   stats_momentum: 0.01  # per training step the grid's normalisation and per-token change rates move this far towards the batch's (the encoder changes)
@@ -102,3 +114,17 @@ loss:
       num_proj: 1024
   patch:  # extensions.patch_joint
     weight: 1.0  # the grid rollout's squared error (per number, normalised tokens), discounted per step as loss.rollout
+  change:  # extensions.change_head
+    weight: 0.5  # the change head's focal loss, summed over places and steps and divided by the number of places that change (as RetinaNet). Kept near the
+                 # prediction loss: heads at 7.6x it made the latent memorise levels (m12 arm 2, Nov 2026)
+    focal_alpha: 0.25  # focal loss (Lin et al. 2017, arXiv:1708.02002), the paper's values: alpha weights the places that change against the others,
+    focal_gamma: 2.0   # gamma turns down places the head already gets right (walls that never change, the step bar that always does), so the hard ones keep the loss.
+                       # Plain binary cross-entropy (the first change-head run, 7 Dec) let the 59 of 64 unchanged places carry 92% of the loss
+  grid_change:  # extensions.grid_change
+    weight: 0.5  # focal loss as loss.change (summed over places and moves, divided by the number of places that change). Trains grid predictor and encoder (layers 1-6)
+    focal_alpha: 0.25
+    focal_gamma: 2.0
+  local_change:  # extensions.local_change
+    weight: 0.5  # focal loss as loss.grid_change, the same targets. Trains the head and the encoder (layers 1-6)
+    focal_alpha: 0.25
+    focal_gamma: 2.0

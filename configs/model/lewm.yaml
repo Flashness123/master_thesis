@@ -35,6 +35,19 @@ action_decoder:  # Delta-JEPA (arXiv:2606.31232): recovers the executed action f
   hidden_dim: 512
   output_dim: 7  # ACTION1..ACTION7 (the 7-way one-hot part of the 9-D action vector)
 
+change_head:  # the change head: from z_t and the imagined latent k moves later, per place of the 8 x 8 grid whether it changes in between; built only with extensions.change_head (training/lewm.py drops it otherwise)
+  _target_: master_thesis.models.lewm.MLP
+  input_dim: ???  # 2 x embed_dim (z_t and the imagined latent side by side), filled in by training/lewm.py
+  hidden_dim: 512
+  output_dim: 64  # one logit per place of the 8 x 8 grid (each place 8 x 8 cells of the 64 x 64 frame)
+
+local_change_head:  # the local change detector: per place, from that place's own two real tokens (frames t and t+1), whether the place changed; the same head for all
+                    # 64 places. Built only with extensions.local_change (training/lewm.py drops it otherwise)
+  _target_: master_thesis.models.lewm.MLP
+  input_dim: ???  # 2 x the place's stacked token (2 x 2 patch tokens = 4 x embed_dim), filled in by training/lewm.py
+  hidden_dim: 512
+  output_dim: 1  # one logit: did any of the place's 8 x 8 cells change
+
 projector:
   _target_: master_thesis.models.lewm.MLP
   input_dim: ${embed_dim}
@@ -67,3 +80,4 @@ grid_predictor:  # the patch world model: the 8 x 8 grid of the encoder's patch 
   mlp_dim: 1024
   cond_dim: ${embed_dim}
   num_frames: 1  # frames it attends to: the current grid alone, as the planner starts from one real frame
+  change_output: false  # one more output per place: does it change in this move; set by training/lewm.py from extensions.grid_change

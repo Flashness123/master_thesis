@@ -37,7 +37,6 @@ def prediction_objective(train_config) -> dict:
                       "discount": float(config.loss.rollout.discount)} if rollout else None,
           "grid": {"weight": float(select("loss.patch.weight", 1.0))} if bool(select("extensions.patch_joint", False)) else None}  # grid models: the weight of their grid loss (patch_loss)
 
-
 class TestTimeTrainer:
   """
   observe() encodes every played frame once with the frozen encoder

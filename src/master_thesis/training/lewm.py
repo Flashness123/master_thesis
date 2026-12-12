@@ -8,6 +8,8 @@ import stable_pretraining as spt
 import stable_worldmodel as swm
 import torch
 import torch.nn.functional as F
+import numpy as np
+import lance
 
 from hydra.core.hydra_config import HydraConfig
 from omegaconf import DictConfig, OmegaConf, open_dict
@@ -16,6 +18,7 @@ from functools import partial
 from pathlib import Path
 from PIL import Image
 from tensorboard.compat.proto.summary_pb2 import Summary
+from torchvision.ops import sigmoid_focal_loss
 from master_thesis.models.lewm import SIGReg
 from master_thesis.paths import model_dir, stablewm_home, timestamp
 from lightning.pytorch.callbacks import Callback
@@ -168,6 +171,22 @@ class ArcGridToPixels:  # ARC: flattened colour grid → normalized RGB image fo
 
     return (pixels - mean) / std  # normalized [T, 3, 224, 224]
 
+class BorderNoise:  # distractor experiment (cfg.distractor = "tv"): ArcGridToPixels on grids with TV noise on the border
+  """
+  GETS:    mask [4096] bool -- the border pixels to cover (pixels that never change in the data); to_pixels -- ArcGridToPixels.
+  DOES:    draws new random colours (0..15) on the masked pixels of every frame, then converts to pixels. The noise is unpredictable
+           and irrelevant to the game; only the encoder's input sees it (batch["grid"] stays clean for Delta-JEPA's changed cells).
+  RETURNS: pixels [T, 3, img_size, img_size], as ArcGridToPixels.
+  """
+
+  def __init__(self, mask: torch.Tensor, to_pixels: ArcGridToPixels):
+    self.mask, self.to_pixels = mask, to_pixels
+
+  def __call__(self, grids: torch.Tensor) -> torch.Tensor:
+    grids = torch.as_tensor(grids).clone()
+    grids[:, self.mask] = torch.randint(0, 16, (grids.shape[0], int(self.mask.sum())), dtype=grids.dtype)  # new colours in every frame  [T, border pixels]
+    return self.to_pixels(grids)
+
 class ArcActionEncoding:  # ARC: [id, x, y] → 9-D vector (7-way one-hot + normalized x + normalized y)
   """
   Turn one episode's raw actions into the fixed-width vector the action encoder expects.
@@ -234,7 +253,16 @@ def build_dataset(cfg: DictConfig):  # opens the Lance data as fixed-length wind
                                   num_steps=window,
                                   keys_to_load=list(cfg.data.keys_to_load), )
 
-  grid_transform = (dt.transforms.WrapTorchTransform(ArcGridToPixels(cfg.img_size), source="grid", target="pixels", ))  # [4096]->[3,224,224]
+  to_pixels = ArcGridToPixels(cfg.img_size)
+  if cfg.get("distractor") == "tv":  # distractor experiment: TV noise on the border pixels that never change in the data
+    sampled = torch.randperm(len(dataset), generator=torch.Generator().manual_seed(0))[:500]  # 500 random windows
+    frames = torch.cat([torch.as_tensor(dataset[int(i)]["grid"]).reshape(-1, 4096) for i in sampled])  # their frames  [500 * window, 4096]
+    region = torch.zeros(64, 64, dtype=torch.bool)
+    region[:48, :8] = True  # the left column of places above the key box (as evaluation/representation_study/distractors.border_mask)
+    mask = (frames == frames[0]).all(dim=0) & region.reshape(-1)  # border pixels identical in every sampled frame  [4096]
+    to_pixels = BorderNoise(mask, to_pixels)
+    print(f"Distractor: TV noise on {int(mask.sum())} border pixels")
+  grid_transform = (dt.transforms.WrapTorchTransform(to_pixels, source="grid", target="pixels", ))  # [4096]->[3,224,224]
   action_transform = (dt.transforms.WrapTorchTransform(ArcActionEncoding(), source="action", target="action", ))  # [3]->[9]
   dataset.transform = (dt.transforms.Compose(grid_transform, action_transform, ))  # run them in order for every item
   action_input_dim = 9  # 7 action one-hot + x + y
@@ -301,7 +329,10 @@ def build_dataloaders(dataset, cfg: DictConfig):
   sampling_cfg = cfg.get("sampling")
 
   if sampling_cfg is not None:
-    sampler = build_arc_sampler(dataset=dataset, train_indices=window_groups[0], success_probability_sampling=sampling_cfg.success_probability_sampling, seed=int(cfg.seed) + 1, )
+    first_target = cfg.loss.rollout.context if cfg.extensions.rollout_loss else cfg.wm.history_size  # the window's first frame the losses predict (3 of 0..7 with the rollout loss)
+    sampler = build_arc_sampler(dataset=dataset, train_indices=window_groups[0], success_probability_sampling=sampling_cfg.success_probability_sampling, seed=int(cfg.seed) + 1,
+                                event_probability_sampling=sampling_cfg.get("event_probability_sampling"), event_margin=sampling_cfg.get("event_margin", 3),
+                                lance_path=cfg.data.name, first_target=first_target, min_changed_cells=cfg.loss.action.min_changed_cells, )
     train_loader_cfg = dict(loader_cfg)
     train_loader_cfg.pop("shuffle", None)  # a sampler and shuffle=True are mutually exclusive in DataLoader
     train_loader = torch.utils.data.DataLoader(train_set, **train_loader_cfg, sampler=sampler, generator=generator, )
@@ -317,19 +348,26 @@ def build_dataloaders(dataset, cfg: DictConfig):
   test_loader = torch.utils.data.DataLoader(test_set, **eval_loader_cfg)  # In order
   return train_loader, val_loader, test_loader  # drawn by weighted sampler, shuffled, ordered
 
-def build_arc_sampler(dataset, train_indices, success_probability_sampling, seed):
+def build_arc_sampler(dataset, train_indices, success_probability_sampling, seed, event_probability_sampling=None, event_margin=3, lance_path=None, first_target=None,
+                      min_changed_cells=10):
   """
-  Build a weighted sampler so training draws windows by LEVEL and by OUTCOME, not uniformly.
+  Build a weighted sampler so training draws windows by LEVEL, by OUTCOME and (optionally) by EVENT, not uniformly.
 
   GETS:    dataset -- the windowed Lance view (used for its metadata columns + episode geometry).
            train_indices -- the window indices that belong to the TRAIN split (from build_dataloaders).
            success_probability_sampling -- p in (0,1): within a level, the share of draws that should
              come from SUCCESSFUL episodes (the rest from failed ones).
            seed -- RNG seed for the sampler (caller passes cfg.seed + 1).
+           event_probability_sampling -- q in (0,1) or None: within an episode, the share of draws from its event windows (None = all windows alike).
+           event_margin -- an event: at least this many more of the 64 places change than in the level's median unblocked move.
+           lance_path -- the Lance table (cfg.data.name); the per-state change counts are cached next to it.
+           first_target -- the window's first frame the losses predict; a window is an event window if a move INTO one of its target frames is an event.
+           min_changed_cells -- moves that change at most this many cells are blocked (as for Delta-JEPA) and left out of the level's median.
   DOES:    reads start_level + episode_success straight off the Lance table (bypassing the batch),
            groups train episodes by (level, success), then assigns each window a draw weight so that:
              every level is equally likely (1/num_levels), and
-             within a level, success vs failure is split p : 1-p.
+             within a level, success vs failure is split p : 1-p, and
+             within an episode, event vs other windows is split q : 1-q (if the episode has both).
   RETURNS: a WeightedRandomSampler over the train windows (replacement=True), i.e. an object the
            DataLoader calls to pick which window index to fetch next.
 
@@ -340,7 +378,8 @@ def build_arc_sampler(dataset, train_indices, success_probability_sampling, seed
   = (1 / num_levels)          ← every level equally likely, even if level 1 has 100x the data
   x (p  or  1-p)              ← success/failure share within the level
   / num_episodes_in_bucket    ← every episode in the bucket equally likely
-  / num_windows_in_episode    ← every window in the episode equally likely
+  x (q  or  1-q)              ← event/other share within the episode (only with event_probability_sampling, and only if the episode has both)
+  / num_windows_in_group      ← every window of its group (event or other; without events: the whole episode) equally likely
   """
   p = float(success_probability_sampling)
 
@@ -401,6 +440,50 @@ def build_arc_sampler(dataset, train_indices, success_probability_sampling, seed
     raise ValueError("Eligible levels missing from the training split: "
                      f"{sorted(missing_levels)}. Add coverage or revise the episode split.")
 
+  # Events (event_probability_sampling): moves where more happens than a plain move (a refill, a changer, the level ending) are rare, so every episode
+  # can give its windows with such a move a fixed share q of its draws, as UNREAL samples rewarding moments as often as all others (Jaderberg et al. 2017,
+  # arXiv:1611.05397). Found from the frames alone, by how many places a move changes; rarity, not the model's error, so unpredictable noise can't take over.
+  is_event = None  # per train window (positions as in train_set): does a move into one of its target frames change clearly more places than a plain move
+  if event_probability_sampling is not None:
+    q = float(event_probability_sampling)
+    if not 0 < q < 1:
+      raise ValueError("event_probability_sampling must be between 0 and 1")
+    if dataset.frameskip != 1:
+      raise ValueError("event_probability_sampling counts the changes between stored states; it needs frameskip 1")
+    # Per stored state: how many of its 64 places (8 x 8 cells each) and how many cells differ from the previous state of its episode (0 for an episode's
+    # first state). One pass over all frames (8.7M states of syn1000_train: a few minutes), saved next to the Lance table and reused by later runs.
+    cache = Path(str(lance_path).removesuffix(".lance") + "_changes.npz")
+    if not cache.exists():
+      places, cells, previous = [], [], None
+      for batch in lance.dataset(str(lance_path)).to_batches(columns=["grid"], batch_size=20000):  # in table order, the order dataset.offsets counts rows in
+        grids = batch.column("grid").flatten().to_numpy(zero_copy_only=False).reshape(-1, 4096)  # [rows, 4096] colour indices
+        before = np.concatenate([grids[:1] if previous is None else previous, grids[:-1]])  # each row's previous row (the table's first row: itself)
+        differs = grids != before  # [rows, 4096]
+        cells.append(differs.sum(axis=1).astype(np.uint16))
+        places.append(differs.reshape(-1, 8, 8, 8, 8).any(axis=(2, 4)).sum(axis=(1, 2)).astype(np.uint8))  # the 64 x 64 frame row by row: place row, cell row, place column, cell column
+        previous = grids[-1:]
+      places, cells = np.concatenate(places), np.concatenate(cells)
+      places[np.asarray(dataset.offsets)], cells[np.asarray(dataset.offsets)] = 0, 0  # an episode's first state follows the previous episode's last one in the table
+      temporary = cache.with_suffix(".tmp.npz")
+      np.savez(temporary, places=places, cells=cells)
+      os.replace(temporary, cache)  # whole or not at all, also if two runs start at once
+      print(f"Sampler events: change counts of {len(places)} states saved to {cache}")
+    changes = np.load(cache)
+    places, cells = torch.from_numpy(changes["places"].astype(np.int64)), torch.from_numpy(changes["cells"].astype(np.int64))
+    if places.numel() != total_rows:
+      raise ValueError(f"{cache} has {places.numel()} states, the table {total_rows}: delete it to recount")
+    # An event: a move that changes at least event_margin more places than the level's median unblocked move. Median over the level's training episodes;
+    # blocked moves (at most min_changed_cells cells, only the step bar) are left out, as random play bumps into walls a lot and would pull it down.
+    is_event_row = torch.zeros(total_rows, dtype=torch.bool)  # per stored state: the move INTO it is an event
+    for level, outcomes in groups.items():
+      rows = torch.cat([torch.arange(int(dataset.offsets[episode]) + 1, int(dataset.offsets[episode]) + int(dataset.lengths[episode])) for episode in outcomes[True] + outcomes[False]])
+      unblocked = rows[cells[rows] > min_changed_cells]
+      if len(unblocked):
+        is_event_row[rows] = places[rows] >= places[unblocked].median() + event_margin
+    starts = torch.tensor([dataset.clip_indices[window_index] for window_index in train_indices])  # [windows, 2]: episode, first state in it
+    first_rows = torch.as_tensor(np.asarray(dataset.offsets), dtype=torch.long)[starts[:, 0]] + starts[:, 1]  # the window's first state in the table
+    is_event = is_event_row[first_rows[:, None] + torch.arange(first_target, dataset.num_steps)].any(dim=1)  # a move into a target frame (3..7) is an event
+
   weights = torch.zeros(len(train_indices), dtype=torch.double)
   level_probability = 1.0 / len(groups)
 
@@ -425,8 +508,16 @@ def build_arc_sampler(dataset, train_indices, success_probability_sampling, seed
       episode_probability = (level_probability * outcome_probability / len(episodes))
 
       for episode in episodes:
-        positions = episode_positions[episode]
-        weights[positions] = episode_probability / len(positions)
+        positions = torch.as_tensor(episode_positions[episode])
+        flagged = is_event[positions] if is_event is not None else None
+        if flagged is not None and flagged.any() and not flagged.all():  # q of the episode's draws to its event windows, 1 - q to the others
+          weights[positions[flagged]] = episode_probability * q / int(flagged.sum())
+          weights[positions[~flagged]] = episode_probability * (1 - q) / int((~flagged).sum())
+        else:
+          weights[positions] = episode_probability / len(positions)
+
+  if is_event is not None:
+    print(f"Sampler events: {is_event.double().mean():.3f} of the training windows have an event in their target frames; they get {weights[is_event].sum() / weights.sum():.3f} of the draws")
 
   return torch.utils.data.WeightedRandomSampler(weights=weights, num_samples=len(train_indices), replacement=True, generator=torch.Generator().manual_seed(seed), )
 
@@ -446,6 +537,9 @@ def lewm_forward(self, batch, stage, cfg, ):
              SIGReg     -- on the latents, or TC-SIGReg on their window-centred version (extensions.tc_sigreg)
              action     -- Delta-JEPA's action decoder (extensions.delta_jepa)
              grid       -- the patch world model's rollout of the grid of patch tokens (extensions.patch_joint)
+             change     -- the change head: per place of the grid whether it changes from frame t to t+k, from z_t and the imagined ẑ_t+k (extensions.change_head)
+             grid change -- the grid predictor's change output: per place whether it changes in a move, from the real grid before it; trains the encoder too (extensions.grid_change)
+             local change -- per place, from only its own two real tokens (frames t and t+1), whether it changed; trains the encoder (extensions.local_change)
            Logs every term each training step, and world-model metrics once per val epoch.
   RETURNS: {"loss", one entry per term} -- spt backprops on "loss".
   """
@@ -463,6 +557,7 @@ def lewm_forward(self, batch, stage, cfg, ):
   embeddings = output["emb"]  # z0..z(T-1)   [B, T, 192]
   action_embeddings = output["act_emb"]  # e(a0)..e(a(T-1))  [B, T, 192]
   terms = {}  # every loss term: logged name -> (weight in the total loss, value)
+  change_metrics = {}  # the change heads' hit rates (extensions.change_head, extensions.grid_change, extensions.local_change), logged next to the terms
 
   # --- prediction: one-step, rollout, or both ---
   if extensions.one_step_loss:
@@ -483,6 +578,8 @@ def lewm_forward(self, batch, stage, cfg, ):
     for real in range(1, context + 1):
       predictions = self.model.predict_rollout(embeddings[:, context - real:context], action_embeddings[:, context - real:context + num_preds - 1], history_size)  # [B, K, 192]
       step_errors[real] = (predictions - targets).pow(2).mean(dim=(0, 2))  # targets NOT detached, as before and as in the paper
+      if real == 1:
+        imagined_from_one = predictions  # ẑ(context)..ẑ(context+K-1) imagined from the last real frame alone, as the planner imagines; the change head reads them  [B, K, 192]
     terms["rollout_pred_loss"] = (cfg.loss.rollout.weight, sum((weights / weights.sum() * errors).sum() for errors in step_errors.values()) / context)  # normalized, so the loss keeps the scale of a single-step MSE
 
   # --- grid: the patch world model ---
@@ -508,6 +605,42 @@ def lewm_forward(self, batch, stage, cfg, ):
     discount = cfg.loss.rollout.discount ** torch.arange(grid_steps, device=embeddings.device, dtype=torch.float32) # 0.95 discount
     terms["patch_loss"] = (cfg.loss.patch.weight, (discount / discount.sum() * grid_errors).sum())  # the grid loss
 
+    if extensions.grid_change or extensions.local_change:  # what both change losses read: the grids WITH their gradient, and per move which places change
+      live_grids = grid_predictor.stack(patch_tokens).unflatten(0, embeddings.shape[:2])  # the grids of all frames, NOT cut off from the encoder  [B, T, 64, 768]
+      cells = batch["grid"].unflatten(-1, (8, 8, 8, 8))  # [B, T, 8, 8, 8, 8]: place row, cell row in the place, place column, cell column
+      move_changes = (cells[:, 1:] != cells[:, :-1]).any(dim=5).any(dim=3).flatten(-2).float()  # per move t -> t+1 and place whether any of its cells differs  [B, T-1, 64]
+
+    if extensions.grid_change:
+      # The grid change loss. For every move of the window (frames t -> t+1, all T - 1 of them) the grid predictor also says, per place, whether the
+      # place changes; the targets come from the frames (any of its 8 x 8 cells differs). It reads the REAL grid of frame t WITH its gradient, so this
+      # loss trains the encoder (layers 1-6) as well: the layer-6 tokens have to carry what lets the grid predictor tell which places a move changes,
+      # the player and the walls next to it, refills, changers, the goal, details the CLS can't hold. Not E1-E4: their targets were the encoder's own
+      # tokens, which it could make easy by dropping detail (hence SIGReg on every place); these come from the frames, so a flatter grid only does worse.
+      # One step from real grids, not along the imagined rollout, so the predictor can't pass hints to itself in imagined tokens. Moves stay detached
+      # as for the grid loss. Focal loss as for the change head (rare, hard changes keep the loss).
+      _, grid_change_logits = grid_predictor(live_grids[:, :-1].flatten(0, 1)[:, None], action_embeddings[:, :-1].detach().flatten(0, 1)[:, None], with_change=True)  # from frames 0..T-2  [B * (T-1), 64]
+      grid_change_targets = move_changes.flatten(0, 1)  # per place whether it changes in the move  [B * (T-1), 64]
+      focal = sigmoid_focal_loss(grid_change_logits.float(), grid_change_targets, alpha=cfg.loss.grid_change.focal_alpha, gamma=cfg.loss.grid_change.focal_gamma, reduction="sum")
+      terms["grid_change_loss"] = (cfg.loss.grid_change.weight, focal / grid_change_targets.sum().clamp(min=1))
+      with torch.no_grad():  # recall on the places that change, false alarms on those that don't
+        said, truth = grid_change_logits > 0, grid_change_targets > 0
+        change_metrics.update({"grid_change_recall": said[truth].float().mean(), "grid_change_false_alarm": said[~truth].float().mean()})
+
+    if extensions.local_change:
+      # The local change detector, the fallback for the grid change loss. For every move t -> t+1 and every place, one small head (the same for all 64
+      # places) sees ONLY that place's own two real tokens, in frame t and in frame t+1, and says whether any of the place's 8 x 8 cells changed (targets
+      # from the frames, as above). No other place and no move take part: it spots a change, it doesn't predict one. Its loss trains the encoder
+      # (layers 1-6) through both tokens, so every change in a place, small ones too (a refill used up, a changer switching), has to move that place's
+      # token, which is what the planner's grid distance measures. A token that also carries far-away content (the player elsewhere) changes in moves
+      # that leave its place alone, which here only raises false alarms, so unlike E3 nothing rewards spreading the player into every place.
+      # It teaches no consequences of moves (that refills fill the bar). Focal loss as for the grid change loss.
+      local_change_logits = self.model.local_change_head(torch.cat([live_grids[:, :-1], live_grids[:, 1:]], dim=-1)).squeeze(-1)  # [B, T-1, 64, 1536] -> [B, T-1, 64]
+      focal = sigmoid_focal_loss(local_change_logits.float(), move_changes, alpha=cfg.loss.local_change.focal_alpha, gamma=cfg.loss.local_change.focal_gamma, reduction="sum")
+      terms["local_change_loss"] = (cfg.loss.local_change.weight, focal / move_changes.sum().clamp(min=1))
+      with torch.no_grad():  # recall on the places that change, false alarms on those that don't
+        said, truth = local_change_logits > 0, move_changes > 0
+        change_metrics.update({"local_change_recall": said[truth].float().mean(), "local_change_false_alarm": said[~truth].float().mean()})
+
   # --- SIGReg: anti-collapse ---
   sigreg_input = embeddings  # [B, T, D]; LeWM: SIGReg on the embeddings themselves
   if extensions.tc_sigreg:
@@ -527,10 +660,33 @@ def lewm_forward(self, batch, stage, cfg, ):
     action_loss = F.cross_entropy(action_logits.flatten(0, 1), action_targets.flatten(), ignore_index=-1) if (action_targets >= 0).any() else action_logits.sum() * 0  # a batch without a single usable transition would give NaN
     terms["action_loss"] = (cfg.loss.action.weight, action_loss)
 
+  # --- change head ---
+  if extensions.change_head:
+    # The change head: from the last real frame's latent z_t and the latents the predictor imagines 1..K moves later, say for every place of the
+    # 8 x 8 grid whether it changes between frame t and t+k (any of its 8 x 8 cells). The targets come from the window's own frames. Its loss trains
+    # the head, the predictor and the encoder, so the latent has to hold whatever decides which places change: the player and the walls in its way,
+    # a refill it walks onto, a changer, the goal. A place that changes in every frame (a clock, noise) is learned as "always", without its content.
+    # The forward twin of Delta-JEPA's action decoder, which asks only for what tells the moves apart (the player).
+    last = cfg.loss.rollout.context - 1  # frame t: the last real frame, where the imagined latents start
+    current = embeddings[:, last:last + 1].expand_as(imagined_from_one)  # z_t next to each imagined latent  [B, K, 192]
+    change_logits = self.model.change_head(torch.cat([current, imagined_from_one], dim=-1).flatten(0, 1)).unflatten(0, imagined_from_one.shape[:2])  # [B, K, 64]
+    cells = batch["grid"].unflatten(-1, (8, 8, 8, 8))  # [B, T, 8, 8, 8, 8]: place row, cell row in the place, place column, cell column (the 64 x 64 frame row by row)
+    changed = cells[:, last + 1:last + 1 + num_preds] != cells[:, last:last + 1]  # which cells differ from frame t, k = 1..K moves later  [B, K, 8, 8, 8, 8]
+    change_targets = changed.any(dim=5).any(dim=3).flatten(-2).float()  # per place (row by row, as the grid's places) whether any of its cells changed  [B, K, 64]
+    # Focal loss (Lin et al. 2017, arXiv:1708.02002): binary cross-entropy times alpha_t (1 - p_t)^gamma, so the many places the head already gets right
+    # (walls that never change, the step bar that always does, noise that always changes) fade out and the rare, hard changes keep the loss. Summed and
+    # divided by the number of places that change, as RetinaNet divides by its foreground anchors. Not taken over: RetinaNet's start bias (prior 0.01);
+    # here about 1 place in 13 changes, so the first steps' loss stays small (1.6 with all places at 0.5)
+    focal = sigmoid_focal_loss(change_logits.float(), change_targets, alpha=cfg.loss.change.focal_alpha, gamma=cfg.loss.change.focal_gamma, reduction="sum")
+    terms["change_loss"] = (cfg.loss.change.weight, focal / change_targets.sum().clamp(min=1))
+    with torch.no_grad():  # recall on the places that change, false alarms on those that don't (most places never change, so the loss alone hides misses)
+      said, truth = change_logits > 0, change_targets > 0
+      change_metrics.update({"change_recall": said[truth].float().mean(), "change_false_alarm": said[~truth].float().mean()})
+
   loss = sum(weight * value for weight, value in terms.values())
 
   if self.training:  # training: one value per step, no epoch averages (epochs are short when training by steps) | Now: run(max_epochs)  ⊃  epochs(one training set)  ⊃  steps(batch of windows)  ⊃  windows(T states)
-    self.log_dict({"train/loss": loss.detach(), **{f"train/{name}": value.detach() for name, (_, value) in terms.items()}, }, on_step=True, on_epoch=False, sync_dist=True, )
+    self.log_dict({"train/loss": loss.detach(), **{f"train/{name}": value.detach() for name, (_, value) in terms.items()}, **{f"train/{name}": value for name, value in change_metrics.items()}, }, on_step=True, on_epoch=False, sync_dist=True, )
   else:  # validation: one value per epoch
     # World-model metrics on the window's first history_size + 1 frames: the same quantities in every configuration, so runs stay comparable.
     # With the rollout loss, their teacher-forced part (3 REAL frames as history) is a situation the model is not trained on.
@@ -549,6 +705,7 @@ def lewm_forward(self, batch, stage, cfg, ):
       metrics["action_accuracy"] = (action_logits.argmax(dim=-1) == action_targets)[valid].float().mean()  # share of transitions whose action is recovered from the latent difference; 1/7 = chance
     if extensions.patch_joint:  # per step the grid error relative to "nothing changes", over all places and the changing ones, and the collapse detectors
       metrics.update(grid_metrics(grids[:, start], imagined_grids, grid_targets))
+    metrics.update(change_metrics)
     self.log_dict({"val/loss": loss.detach(), **{f"val/{name}": value.detach() for name, (_, value) in terms.items()}, **{f"val/{name}": value for name, value in metrics.items()}, }, on_step=False, on_epoch=True, batch_size=embeddings.shape[0], sync_dist=True, )  # on_epoch=True -> Lightning averages each metric over the whole val set before logging
   return {"loss": loss, **{name: value for name, (_, value) in terms.items()}}
 
@@ -561,6 +718,12 @@ def main(cfg: DictConfig) -> None:
     raise ValueError("Switch on extensions.one_step_loss and/or extensions.rollout_loss: without a prediction loss the predictor is not trained")
   if cfg.extensions.patch_joint and not cfg.extensions.rollout_loss:
     raise ValueError("extensions.patch_joint imagines the grid over the rollout loss's window (loss.rollout.context + wm.num_preds frames): switch on extensions.rollout_loss")
+  if cfg.extensions.get("change_head") and not cfg.extensions.rollout_loss:
+    raise ValueError("extensions.change_head reads the latents the rollout loss imagines: switch on extensions.rollout_loss")
+  if cfg.extensions.get("grid_change") and not cfg.extensions.patch_joint:
+    raise ValueError("extensions.grid_change is an output of the grid predictor: switch on extensions.patch_joint")
+  if cfg.extensions.get("local_change") and not cfg.extensions.patch_joint:
+    raise ValueError("extensions.local_change reads the grid of layer-6 patch tokens the grid predictor builds: switch on extensions.patch_joint")
 
   dataset = build_dataset(cfg)
 
@@ -577,6 +740,19 @@ def main(cfg: DictConfig) -> None:
   if not cfg.extensions.patch_joint:  # the grid predictor only exists for the patch world model, for the same reason
     with open_dict(cfg):
       cfg.model.pop("grid_predictor", None)
+  else:
+    with open_dict(cfg):  # its change output only with extensions.grid_change (model_config.json then rebuilds it for evaluation)
+      cfg.model.grid_predictor.change_output = bool(cfg.extensions.get("grid_change"))
+  with open_dict(cfg):  # the change head only exists with extensions.change_head; it reads z_t and an imagined latent side by side
+    if cfg.extensions.get("change_head"):
+      cfg.model.change_head.input_dim = 2 * cfg.embed_dim
+    else:
+      cfg.model.pop("change_head", None)
+  with open_dict(cfg):  # the local change detector only exists with extensions.local_change; it reads one place's stacked token (2 x 2 patch tokens) in two frames side by side
+    if cfg.extensions.get("local_change"):
+      cfg.model.local_change_head.input_dim = 2 * 4 * cfg.embed_dim
+    else:
+      cfg.model.pop("local_change_head", None)
   model = hydra.utils.instantiate(cfg.model, )
 
   init_weights = cfg.get("init_weights")

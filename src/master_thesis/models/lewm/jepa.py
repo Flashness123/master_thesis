@@ -18,15 +18,21 @@ class JEPA(nn.Module):
     projector      -- MLP 192->2048->192 (BatchNorm); post-processes the CLS token into the state latent.
     pred_proj      -- MLP 192->2048->192; post-processes the predictor's output.
     action_decoder -- optional (Delta-JEPA): MLP 192->512->7, the action behind a latent difference.
+    change_head    -- optional (extensions.change_head): MLP 384->512->64, from z_t and an imagined later latent, per place of the 8 x 8 grid
+                      whether it changes in between. Only shapes the latent in training; planning does not use it.
+    local_change_head -- optional (extensions.local_change): MLP 1536->512->1, from one place's stacked layer-6 token in frames t and t+1, whether
+                      that place changed. Only shapes the encoder in training; planning does not use it.
     grid_predictor -- optional (patch world model): GridPredictor, the 8 x 8 grid of the encoder's patch tokens one move ahead; the
                       planner imagines and compares grids with it (encode_grid, rollout_grid).
 
   Training uses only encode() + predict()
   Inference uses CEM = rollout()/criterion()/get_cost()
   """
-  def __init__(self, encoder, predictor, action_encoder, projector=None, pred_proj=None, action_decoder=None, grid_predictor=None, ):  # an old S+D+T or LeWM checkpoint has no grid weights and loads exactly as before
+  def __init__(self, encoder, predictor, action_encoder, projector=None, pred_proj=None, action_decoder=None, grid_predictor=None, change_head=None, local_change_head=None, ):  # an old S+D+T or LeWM checkpoint has no grid weights and loads exactly as before
     super().__init__()
     self.grid_predictor = grid_predictor  # the patch world model (optional). None = none, so older runs still load.
+    self.change_head = change_head  # the change head (optional): which places change, read from the latents. None = none, so older runs still load.
+    self.local_change_head = local_change_head  # the local change detector (optional): whether a place changed, from its own two tokens. None = none, so older runs still load.
 
     self.encoder = encoder
     self.predictor = predictor

@@ -313,8 +313,13 @@ def load_checkpoint(checkpoint: str, device: str):
     old = {name: grid.pop(name) for name in ("global_token", "condition_on_latent", "local_mixing") if name in grid}
     if old.get("global_token", False) or old.get("condition_on_latent", False) or not old.get("local_mixing", True):
       raise ValueError(f"{run}: not the grid-only grid predictor with local mixing; load it on the self-play-agent branch")
+  # Runs trained with fact heads (patches + heads, on the self-play-agent branch) have one more part, factor_decoder: an MLP that reads the
+  # discovered facts from the CLS latent. It only shaped the encoder during training; planning and the evaluations never use it, so it is left out
+  heads = [name for name in ("factor_decoder", "fact_decoder") if model_config.pop(name, None) is not None]  # the head parts this run has, e.g. ["factor_decoder"]
   model = instantiate(model_config)  # Hydra builds the model from the architecture: the same classes and sizes as in training, with fresh weights
-  model.load_state_dict(torch.load(weights_file, map_location="cpu", weights_only=True), strict=True)  # then the trained weights; strict: every name and shape must match, so a wrong architecture fails here
+  weights_dict = torch.load(weights_file, map_location="cpu", weights_only=True)
+  weights_dict = {name: value for name, value in weights_dict.items() if name.split(".")[0] not in heads}  # without the heads' weights ("factor_decoder.0.weight", ...)
+  model.load_state_dict(weights_dict, strict=True)  # then the trained weights; strict: every name and shape must match, so a wrong architecture fails here
   model.to(device).eval()  # onto the GPU / CPU, and evaluation mode (no dropout, BatchNorm uses its saved statistics)
 
   config = OmegaConf.load(folder / "train_config.yaml")  # how the run was trained: from it, what the evaluations need to know about the model
@@ -766,6 +771,7 @@ class ExhaustivePlanner:
     if self.distance == "grid" and getattr(model, "grid_predictor", None) is None:  # the grid distance needs a grid predictor; an S+D+T model has none
       raise ValueError("distance 'grid' needs a model trained with extensions.patch_joint (model.grid_predictor)")
     self.replan_every = min(parameters.replan_every, parameters.horizon)
+    self.plan_chunk = getattr(parameters, "plan_chunk", None) or 4 ** parameters.horizon  # "grid" only: how many plans are imagined at once (all 1,024 by default; fewer on a GPU with little memory)
     self.to_pixels = ArcGridToPixels(img_size)
     self.goal = self.pixels(goal_grid)
     if self.distance == "grid":  # the goal frame's grid [64, 768]; computed once here, because a planner is made per waypoint and its goal never changes
@@ -787,17 +793,21 @@ class ExhaustivePlanner:
       if self.distance == "grid":  # patch world model: imagine all 1,024 plans on the grid
         start = self.model.encode_grid(self.pixels(grid)[0])  # the grid of the frame we are in now: 64 places x 768 numbers  [1, 64, 768]
         actions = self.model.action_encoder(self.candidates[0])  # every plan as 5 action latents, one per move  [1024, 5, 192]
-        # the grid predictor imagines all plans at once, each starting from the same current grid and feeding its own prediction back in after
-        # every move -> for every plan the grid after move 1, 2, 3, 4, 5  [1024, 5, 64, 768]
-        imagined = self.model.rollout_grid(start[:, None].expand(count, -1, -1, -1), actions)
         change_rate = self.model.grid_predictor.change_rate  # per place: how often it changed from one move to the next in training (step bar ~1, walls ~0)  [64]
         weight = 1 - change_rate if self.patch_tokens == "steady" else torch.ones_like(change_rate)  # how much each place counts in the distance  [64]
-        # how far each imagined grid is from the goal grid: per place the squared difference of its 768 numbers, times the place's weight,
-        # added up over the 64 places -> for every plan its distance to the goal after move 1, 2, ..., 5  [1024, 5]
-        grid_distance = ((imagined - self.goal_grid).square().sum(dim=-1) * weight).sum(dim=-1)
-        # how big one move usually is on the grid: the distance between every imagined grid and the one before it (all 1,024 x 5 imagined moves),
-        # and of those the median, leaving out the moves that change almost nothing (walking into a wall)
-        grid_moves = ((torch.cat([start[:, None].expand(count, -1, -1, -1), imagined], dim=1).diff(dim=1).square().sum(dim=-1)) * weight).sum(dim=-1).flatten()
+        grid_distance, grid_moves = [], []
+        for first in range(0, count, self.plan_chunk):  # all plans at once, or on a small GPU in chunks of plan_chunk plans: the same computation for every plan
+          plans = min(self.plan_chunk, count - first)
+          # the grid predictor imagines the plans, each starting from the same current grid and feeding its own prediction back in after
+          # every move -> for every plan the grid after move 1, 2, 3, 4, 5  [plans, 5, 64, 768]
+          imagined = self.model.rollout_grid(start[:, None].expand(plans, -1, -1, -1), actions[first:first + plans])
+          # how far each imagined grid is from the goal grid: per place the squared difference of its 768 numbers, times the place's weight,
+          # added up over the 64 places -> for every plan its distance to the goal after move 1, 2, ..., 5  [plans, 5]
+          grid_distance.append(((imagined - self.goal_grid).square().sum(dim=-1) * weight).sum(dim=-1))
+          # how big each imagined move is on the grid: the distance between every imagined grid and the one before it  [plans * 5]
+          grid_moves.append(((torch.cat([start[:, None].expand(plans, -1, -1, -1), imagined], dim=1).diff(dim=1).square().sum(dim=-1)) * weight).sum(dim=-1).flatten())
+        grid_distance, grid_moves = torch.cat(grid_distance), torch.cat(grid_moves)  # [1024, 5] and [1024 * 5]
+        # how big one move usually is: the median of all 1,024 x 5 imagined moves, leaving out the moves that change almost nothing (walking into a wall)
         one_move = grid_moves[grid_moves > 1e-3 * grid_moves.max()].median()
         # every distance in moves ("this plan comes within 2.1 moves of the goal"). Dividing all plans by the same number cannot make one plan
         # better than another, except between plans whose costs differ only by rounding noise in the last digits (plans that share their first
