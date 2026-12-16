@@ -43,6 +43,8 @@ extensions:  # defaults = plain LeWM (one_step_loss only); switch on the additio
   delta_jepa: false  # Delta-JEPA (arXiv:2606.31232): an action decoder names the action from z_t+1 - z_t (adds model.action_decoder and loss.action)
   patch_joint: false  # the patch world model, with rollout_loss: model.grid_predictor learns to imagine the grid of the encoder's layer-6 patch tokens from the last real frame along the window's actions,
                       # reading the encoder without a gradient (adds loss.patch); the latent losses above stay as the encoder's teacher, the planner plans on the grid
+  grid_change: false  # with patch_joint: the grid predictor also says per place whether it changes in this move, from the REAL grid of the frame before, and this loss
+                      # trains the encoder too (adds loss.grid_change). Targets from the frames, so a flatter grid can't make it easier (E1-E4's targets were the encoder's own tokens)
 
 patch:  # extensions.patch_joint
   stats_momentum: 0.01  # per training step the grid's normalisation and per-token change rates move this far towards the batch's (the encoder changes)
@@ -102,3 +104,7 @@ loss:
       num_proj: 1024
   patch:  # extensions.patch_joint
     weight: 1.0  # the grid rollout's squared error (per number, normalised tokens), discounted per step as loss.rollout
+  grid_change:  # extensions.grid_change
+    weight: 0.5  # the focal loss summed over places and moves, divided by the number of places that change (as RetinaNet). Trains grid predictor and encoder (layers 1-6)
+    focal_alpha: 0.25  # focal loss (Lin et al. 2017, arXiv:1708.02002), alpha weights the places that change against the others,
+    focal_gamma: 2.0   # gamma turns down places it already gets right

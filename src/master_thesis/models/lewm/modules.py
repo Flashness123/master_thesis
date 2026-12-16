@@ -218,18 +218,21 @@ class GridPredictor(nn.Module):
     The patch world model imagines the 8x8 grid of the encoder's patch tokens one move ahead - used to be able to attend to details.
 
     GETS:    which encoder output to read (layer 6; 16 x 16 patch tokens of 192 numbers), the size of the network (slot_dim, width, depth,
-             heads, dim_head, mlp_dim), the size of the action latent (cond_dim) and how many frames it sees (num_frames, 1 = the current one).
-    DOES:    stack() creates the grid that is predicted and that the planner compares: 64 places, each the 2x2 patch tokens under it side by side, normalised - done to save computation during attention 
-             forward() predicts how every place changes after a move: full attention between all the 64 patches to see information form far away; Predictor starts as "nothing changes" and learns only the changes. 
+             heads, dim_head, mlp_dim), the size of the action latent (cond_dim), how many frames it sees (num_frames, 1 = the current one)
+             and whether it also has the change output (change_output, extensions.grid_change).
+    DOES:    stack() creates the grid that is predicted and that the planner compares: 64 places, each the 2x2 patch tokens under it side by side, normalised - done to save computation during attention
+             forward() predicts how every place changes after a move: full attention between all the 64 patches to see information form far away; Predictor starts as "nothing changes" and learns only the changes.
              change_rate (kept by the training step) says how often each place changes, so the planner can turn down clocks such as the step bar.
-    RETURNS: (forward) the grid after the move [N, 64, 768].
+             With change_output, forward(..., with_change=True) also says per place whether it changes in this move (one logit), which training
+             grades against the frames; the planner doesn't use it.
+    RETURNS: (forward) the grid after the move [N, 64, 768]; with with_change also the change logits [N, 64].
     """
 
 
 
 
     def __init__(self, *, token_dim=192, layer=6, patches=16, slot_dim=64, width=256, depth=6, heads=8, dim_head=32, mlp_dim=1024, cond_dim=192, num_frames=1,
-                 dropout=0.0):
+                 dropout=0.0, change_output=False):
         super().__init__()
         self.layer, self.patches, self.token_dim, self.num_frames = layer, patches, token_dim, num_frames
         self.tokens = (patches // 2) ** 2  # 64 grid tokens
@@ -240,9 +243,10 @@ class GridPredictor(nn.Module):
         self.blocks = nn.ModuleList([SpatialConditionalBlock(width, heads, dim_head, mlp_dim, dropout) for _ in range(depth)]) # the 6 blocks, each with attention over places plus an MLP, steered by c
         self.norm = nn.LayerNorm(width)
         self.out = nn.Linear(width, 4 * token_dim)
+        self.change_out = nn.Linear(width, 1) if change_output else None  # per place: does it change in this move (extensions.grid_change); zero at the start (p = 0.5 everywhere)
         self.frame_position = nn.Parameter(torch.randn(1, num_frames, 1, width) * 0.02)  # per frame of the history
         self.mixers = nn.ModuleList([nn.Conv2d(width, width, 3, padding=1, groups=width) for _ in range(depth)])  # one 3×3 convolution per block, run over the 8×8 arrangement of places, meant as an additional bias towards local effects, didnt have any effect, kept for legacy functionality - can be removed if no models loaded
-        for module in (self.out, *self.mixers):  # zero at the start: "nothing changes"
+        for module in (self.out, *self.mixers, *([self.change_out] if change_output else [])):  # zero at the start: "nothing changes"
             nn.init.zeros_(module.weight)
             nn.init.zeros_(module.bias)
         self.register_buffer("mean", torch.zeros(4 * token_dim))
@@ -260,12 +264,12 @@ class GridPredictor(nn.Module):
         blocks = patch_tokens.reshape(-1, side, 2, side, 2, self.token_dim).permute(0, 1, 3, 2, 4, 5).reshape(-1, side * side, 4 * self.token_dim)
         return (blocks - self.mean) / self.std
 
-    def forward(self, grids, act_emb):
+    def forward(self, grids, act_emb, with_change=False):
         """
         current grid + move → next grid, no history yet
         GETS:    grids -- normalised grids [N, T, 64, 4 * token_dim] of T <= num_frames frames, real or imagined; act_emb -- the action latents
-                 of the moves taken in them [N, T, cond_dim].
-        RETURNS: the grid after the last frame's move [N, 64, 4 * token_dim].
+                 of the moves taken in them [N, T, cond_dim]; with_change -- also return the change logits (needs change_output).
+        RETURNS: the grid after the last frame's move [N, 64, 4 * token_dim]; with with_change also per place the logit of "changes in this move" [N, 64].
         """
         count, frames = grids.shape[:2]
         x = self.join(self.slot(grids.unflatten(-1, (4, self.token_dim))).flatten(-2)) + self.position[:, None]  # each place's 768 numbers split back into its four quarters (the order stack made: TL, TR, BL, BR), then the same layer reads each quarter, then merged into one vector per place, with quarter-specific weights 
@@ -279,7 +283,10 @@ class GridPredictor(nn.Module):
             x = x + mixer(places).permute(0, 2, 3, 1).reshape(count, frames * self.tokens, -1)  # each token adds what its 8 neighbours hold
             x = block(x, c, mask)
         last = self.norm(x).unflatten(1, (frames, self.tokens))[:, -1]  # [N, 64, width] keep only the last frame's 64 tokens; that frame's move is the one we predict the result of
-        return grids[:, -1] + self.out(last) # for each place, the change of its four patch tokens added to the real input grid of the last frame. This is the "learn only the changes"
+        next_grid = grids[:, -1] + self.out(last) # for each place, the change of its four patch tokens added to the real input grid of the last frame. This is the "learn only the changes"
+        if with_change:
+            return next_grid, self.change_out(last).squeeze(-1)  # [N, 64, 768], [N, 64]: read from the same 64 place vectors as the next grid
+        return next_grid
 
 
 class MLP(nn.Module):

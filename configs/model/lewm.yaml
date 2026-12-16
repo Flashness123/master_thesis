@@ -67,3 +67,4 @@ grid_predictor:  # the patch world model: the 8 x 8 grid of the encoder's patch 
   mlp_dim: 1024
   cond_dim: ${embed_dim}
   num_frames: 1  # frames it attends to: the current grid alone, as the planner starts from one real frame
+  change_output: false  # one more output per place: does it change in this move
