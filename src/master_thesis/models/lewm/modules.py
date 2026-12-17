@@ -218,8 +218,9 @@ class GridPredictor(nn.Module):
     The patch world model imagines the 8x8 grid of the encoder's patch tokens one move ahead - used to be able to attend to details.
 
     GETS:    which encoder output to read (layer 6; 16 x 16 patch tokens of 192 numbers), the size of the network (slot_dim, width, depth,
-             heads, dim_head, mlp_dim), the size of the action latent (cond_dim), how many frames it sees (num_frames, 1 = the current one)
-             and whether it also has the change output (change_output, extensions.grid_change).
+             heads, dim_head, mlp_dim), the size of the action latent (cond_dim), how many frames it sees (num_frames: the current one and
+             up to num_frames - 1 before it, as the latent predictor's history) and whether it also has the change output (change_output,
+             extensions.grid_change).
     DOES:    stack() creates the grid that is predicted and that the planner compares: 64 places, each the 2x2 patch tokens under it side by side, normalised - done to save computation during attention
              forward() predicts how every place changes after a move: full attention between all the 64 patches to see information form far away; Predictor starts as "nothing changes" and learns only the changes.
              change_rate (kept by the training step) says how often each place changes, so the planner can turn down clocks such as the step bar.
@@ -264,12 +265,15 @@ class GridPredictor(nn.Module):
         blocks = patch_tokens.reshape(-1, side, 2, side, 2, self.token_dim).permute(0, 1, 3, 2, 4, 5).reshape(-1, side * side, 4 * self.token_dim)
         return (blocks - self.mean) / self.std
 
-    def forward(self, grids, act_emb, with_change=False):
+    def forward(self, grids, act_emb, with_change=False, every_frame=False):
         """
-        current grid + move → next grid, no history yet
-        GETS:    grids -- normalised grids [N, T, 64, 4 * token_dim] of T <= num_frames frames, real or imagined; act_emb -- the action latents
-                 of the moves taken in them [N, T, cond_dim]; with_change -- also return the change logits (needs change_output).
+        the last T frames' grids + the moves taken in them → the grid after the last move
+        GETS:    grids -- normalised grids [N, T, 64, 4 * token_dim] of T <= num_frames frames, oldest first, real or imagined; act_emb -- the action latents
+                 of the moves taken in them [N, T, cond_dim]; with_change -- also return the change logits (needs change_output);
+                 every_frame -- answer at every frame, not only the last: at frame t from frames 0..t (a frame only looks back), so one pass
+                 answers from 1, 2, ..., T frames, as DINO-WM and LeWM train every history length at once (the grid change loss).
         RETURNS: the grid after the last frame's move [N, 64, 4 * token_dim]; with with_change also per place the logit of "changes in this move" [N, 64].
+                 With every_frame both get a frame axis: [N, T, 64, 4 * token_dim] and [N, T, 64], entry t for frame t's move.
         """
         count, frames = grids.shape[:2]
         x = self.join(self.slot(grids.unflatten(-1, (4, self.token_dim))).flatten(-2)) + self.position[:, None]  # each place's 768 numbers split back into its four quarters (the order stack made: TL, TR, BL, BR), then the same layer reads each quarter, then merged into one vector per place, with quarter-specific weights 
@@ -282,8 +286,10 @@ class GridPredictor(nn.Module):
             places = x.reshape(count * frames, side, side, -1).permute(0, 3, 1, 2)  # [N x T, width, 8, 8]
             x = x + mixer(places).permute(0, 2, 3, 1).reshape(count, frames * self.tokens, -1)  # each token adds what its 8 neighbours hold
             x = block(x, c, mask)
-        last = self.norm(x).unflatten(1, (frames, self.tokens))[:, -1]  # [N, 64, width] keep only the last frame's 64 tokens; that frame's move is the one we predict the result of
-        next_grid = grids[:, -1] + self.out(last) # for each place, the change of its four patch tokens added to the real input grid of the last frame. This is the "learn only the changes"
+        last = self.norm(x).unflatten(1, (frames, self.tokens))  # [N, T, 64, width]: at every frame, read from it and the earlier frames
+        if not every_frame:  # [N, 64, width] keep only the last frame's 64 tokens; that frame's move is the one we predict the result of
+            last, grids = last[:, -1], grids[:, -1]
+        next_grid = grids + self.out(last) # for each place, the change of its four patch tokens added to the real input grid of the last frame. This is the "learn only the changes"
         if with_change:
             return next_grid, self.change_out(last).squeeze(-1)  # [N, 64, 768], [N, 64]: read from the same 64 place vectors as the next grid
         return next_grid

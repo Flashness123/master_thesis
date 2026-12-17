@@ -101,11 +101,12 @@ class TestTimeTrainer:
     actions = self.model.action_encoder(self.encode_action(torch.stack([ids, -torch.ones_like(ids), -torch.ones_like(ids)], dim=-1)).to(self.device))  # [id, x, y] -> LeWM's 9 numbers -> action latents  [B, frames - 1, 192]
     history_size, loss = self.objective["history_size"], 0.0
     if self.objective["grid"] is not None:  # grid models: the grid loss alone, as training/lewm.py computes it (patch_loss)
-      grids, start, steps, discount = latents, self.objective["rollout"]["context"] - 1, self.objective["rollout"]["num_preds"], self.objective["rollout"]["discount"]  # start: the last real frame (2); steps: 5
-      imagined = self.model.rollout_grid(grids[:, start:start + 1], actions[:, start:start + steps], self.model.grid_predictor.num_frames)  # from frame 2's real grid, the grids of frames 3 .. 7 along the moves taken, each from the previous imagined one  [B, 5, 64, 768]
-      errors = (imagined - grids[:, start + 1:start + 1 + steps]).pow(2).mean(dim=(0, 2, 3))  # squared error per step against the frozen encoder's real grids, averaged over windows, places and numbers  [5]
+      grids, context, steps, discount = latents, self.objective["rollout"]["context"], self.objective["rollout"]["num_preds"], self.objective["rollout"]["discount"]  # context: real frames before the targets (3); steps: 5
+      targets = grids[:, context:context + steps]  # the frozen encoder's real grids of frames 3 .. 7, the same for every start length  [B, 5, 64, 768]
+      # from the last 1, 2, ..., context real grids, the grids of frames 3 .. 7 along the moves taken, each from the previous imagined one; squared error per step, averaged over windows, places and numbers  [5] per start length
+      errors = [(self.model.rollout_grid(grids[:, context - real:context], actions[:, context - real:context + steps - 1], self.model.grid_predictor.num_frames) - targets).pow(2).mean(dim=(0, 2, 3)) for real in range(1, context + 1)]
       weights = discount ** torch.arange(steps, device=self.device, dtype=torch.float32)  # 1, 0.95, 0.95², ...: later steps count a little less
-      loss = self.objective["grid"]["weight"] * (weights / weights.sum() * errors).sum()
+      loss = self.objective["grid"]["weight"] * sum((weights / weights.sum() * error).sum() for error in errors) / context  # normalized as in training
     if self.objective["one_step"] is not None and self.objective["grid"] is None:
       predictions = self.model.predict(latents[:, :history_size], actions[:, :history_size])  # position j predicts z_(j+1) from the real z_0 .. z_j
       loss = loss + self.objective["one_step"] * (predictions - latents[:, 1:history_size + 1]).pow(2).mean()  # squared error averaged over windows, positions and the 192 numbers

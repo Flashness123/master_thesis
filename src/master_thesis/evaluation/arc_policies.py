@@ -31,9 +31,13 @@ class LewmRolloutPlanner:
   """
   Model-predictive control with LeWM: at every step CEM samples action sequences, LeWM's internal rollout
   imagines where they lead, and the first action of the best sequence is played in the real game.
+  The rollout starts from the current frame and the real frames before it (at most `history`, never more than the
+  predictor sees; fewer at a level start), with the actions played in them. choose_action() keeps every grid it gets
+  and every action it returns (frames, actions); `played` hands over those from before the first call, e.g.
+  (planner.frames, planner.actions) of the previous waypoint's planner.
   """
 
-  def __init__(self, model, env, goal_grid, img_size: int = 224, horizon: int = 5, samples: int = 300, iterations: int = 10, topk: int = 30, replan_every: int = 1, cost_on: str = "path", device: str = "cuda", seed: int = 0, ignore_cells=None):
+  def __init__(self, model, env, goal_grid, img_size: int = 224, horizon: int = 5, samples: int = 300, iterations: int = 10, topk: int = 30, replan_every: int = 1, cost_on: str = "path", device: str = "cuda", seed: int = 0, ignore_cells=None, history: int = 3, played=((), ())):
     import gymnasium as gym
     from stable_worldmodel.planning.solver.categorical_cem import CategoricalCEMSolver
 
@@ -43,20 +47,22 @@ class LewmRolloutPlanner:
     assert action_ids == list(range(1, len(action_ids) + 1)), "the padding below assumes the actions ACTION1..n without gaps"
 
     self.device = device
+    self.history = min(history, model.predictor.pos_embedding.shape[1])  # most real frames a plan starts from
+    self.frames, self.actions = [np.asarray(grid).reshape(-1) for grid in played[0]], [int(action) for action in played[1]]  # the real grids so far and the action played in each (0 = ACTION1); the newest grid's action is still to come
     self.to_pixels = ArcGridToPixels(img_size)  # same preprocessing as in training
     self.goal_grid = np.asarray(goal_grid).reshape(-1)
-    self.goal_pixels = self._pixels(self.goal_grid)
+    self.goal_pixels = self._pixels([self.goal_grid])
     self.compare = ~ignore_cells if ignore_cells is not None else np.ones(self.goal_grid.size, dtype=bool)  # cells that decide "goal reached"
     self.dummy_action = torch.zeros(1, 1, ARC_ACTION_DIM, device=device)  # JEPA.get_cost expects an action entry; the rollout replaces it
     self.distances = []  # the model's distance to the goal, one per plan
     self.replan_every = min(replan_every, horizon)  # 1 = replan after every played action; horizon = play a whole plan (open loop)
     self.queue = deque()  # actions of the current plan that are still to be played
 
-    pad = lambda candidates: torch.nn.functional.pad(candidates, (0, ARC_ACTION_DIM - candidates.shape[-1]))  # one-hot over ACTION1..n -> 9-D LeWM action (x, y stay 0)
+    pad = lambda candidates: torch.cat([self.past.expand(*candidates.shape[:2], -1, -1), torch.nn.functional.pad(candidates, (0, ARC_ACTION_DIM - candidates.shape[-1]))], dim=2)  # the actions played in the real frames before the current one, then the plan; one-hot over ACTION1..n -> 9-D LeWM action (x, y stay 0)
 
     def path_cost(info, candidates):  # a plan is as good as its closest approach to the goal (not only its last state)
       model.get_cost(info, pad(candidates))  # runs LeWM's rollout; fills info["predicted_emb"] and info["goal_emb"]
-      path = info["predicted_emb"][:, :, 1:]  # [batch, samples, horizon, D]: imagined states after move 1, 2, ... (index 0 = current state)
+      path = info["predicted_emb"][:, :, info["pixels"].shape[2]:]  # [batch, samples, horizon, D]: imagined states after move 1, 2, ... (the first latents are the real frames)
       distance = (path - info["goal_emb"][:, None, -1:]).square().sum(dim=-1)  # [batch, samples, horizon]: distance to the goal after every move
       return distance.min(dim=-1).values  # [batch, samples]
 
@@ -66,16 +72,20 @@ class LewmRolloutPlanner:
     self.solver = CategoricalCEMSolver(cost=cost, num_samples=samples, n_steps=iterations, topk=topk, device=device, seed=seed)
     self.solver.configure(action_space=gym.spaces.Discrete(len(action_ids)), n_envs=1, config=SimpleNamespace(horizon=horizon, action_block=1))  # one action per planned step
 
-  def _pixels(self, grid):
-    return self.to_pixels(torch.as_tensor(np.asarray(grid).reshape(1, -1), device=self.device))[None]  # [1, 1, 3, img, img] = (batch, time, ...)
+  def _pixels(self, grids):
+    return self.to_pixels(torch.as_tensor(np.stack([np.asarray(grid).reshape(-1) for grid in grids]), device=self.device))[None]  # [1, frames, 3, img, img] = (batch, time, ...)
 
   @torch.no_grad()
   def choose_action(self, grid) -> int:
+    self.frames.append(np.asarray(grid).reshape(-1))
     if not self.queue:  # plan again only when the current plan is used up
-      plan = self.solver.solve({"pixels": self._pixels(grid), "goal": self.goal_pixels, "action": self.dummy_action})  # CEM over action sequences
+      real = min(self.history, len(self.frames))  # the current frame and up to history - 1 before it
+      self.past = torch.nn.functional.one_hot(torch.as_tensor(self.actions[len(self.actions) - real + 1:], dtype=torch.long, device=self.device), ARC_ACTION_DIM).float()[None, None]  # the actions played in them, as 9-D LeWM actions  [1, 1, real - 1, 9]
+      plan = self.solver.solve({"pixels": self._pixels(self.frames[-real:]), "goal": self.goal_pixels, "action": self.dummy_action})  # CEM over action sequences
       self.distances.append(float(plan["costs"][0]))  # elite mean cost of the last CEM round
       self.queue.extend(int(action) for action in plan["actions"][0, :self.replan_every, 0])  # play this many actions of the best plan
-    return self.queue.popleft()
+    self.actions.append(self.queue.popleft())
+    return self.actions[-1]
 
   def stop(self, grid) -> bool:
     """Goal reached: every cell that is not ignored matches the goal."""
@@ -124,9 +134,10 @@ def follow_waypoints(model, env, waypoints, level: int, max_steps_per_waypoint: 
   compare = ~ignore_cells if ignore_cells is not None else np.ones(np.asarray(grid).size, dtype=bool)  # cells that decide "waypoint reached" (the step counter is ignored)
   differing = lambda played, target: int((np.asarray(played).reshape(-1)[compare] != np.asarray(target).reshape(-1)[compare]).sum())  # how far the played state still is from the waypoint
   closest = []  # per waypoint: fewest differing cells reached (0 = reached exactly)
+  history = ((), ())  # the grids and actions played before the current waypoint, so each new planner plans with the real history
 
   for number, waypoint in enumerate(waypoints, start=1):
-    planner = LewmRolloutPlanner(model, env, waypoint, ignore_cells=ignore_cells, **planner_kwargs)
+    planner = LewmRolloutPlanner(model, env, waypoint, ignore_cells=ignore_cells, played=history, **planner_kwargs)
     steps, ended, nearest = 0, False, differing(grid, waypoint)
     while not planner.stop(grid) and steps < max_steps_per_waypoint and not ended:
       action = planner.choose_action(grid)  # plan 5 steps ahead, play the first action
@@ -141,6 +152,7 @@ def follow_waypoints(model, env, waypoints, level: int, max_steps_per_waypoint: 
       ended = terminated or truncated  # game over / win / step limit of the environment
 
     closest.append(nearest)
+    history = (planner.frames, planner.actions)
     if not planner.stop(grid):  # this waypoint was missed: give up
       break
     reached += 1

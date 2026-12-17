@@ -104,7 +104,7 @@ INFO = {
   "one_step_prediction/prediction_error": {
     "title": "One-step prediction error",
     "text": "How well do encoder and predictor together predict the next state from one real frame and the recorded action? That is the "
-            "planner's first step: no history. Squared difference to the encoded real next state, averaged over the 192 numbers and the states. "
+            "planner's first step at a level start: no history. Squared difference to the encoded real next state, averaged over the 192 numbers and the states. "
             "Subsets: all steps, and by what the step really did: mechanics (the game changed), energy_only (a blocked move, only the energy bar "
             "changed), none (nothing changed).",
     "latex": r"\hat z_{t+1}=p_\theta(z_t,\ a_t),\qquad e_{\text{pred}}=\frac{1}{192}\big\lVert \hat z_{t+1}-z_{t+1}\big\rVert^2"},
@@ -201,7 +201,7 @@ INFO = {
   "action_ranking/spearman": {
     "title": "Action ranking (Spearman)",
     "text": "Does the predictor order the 4 moves by \"which brings me closer to the goal\" like the real game does? That is what the planner "
-            "relies on, but cheaper to measure. From one real frame, like the planner. The goal is the recorded state 5 steps later. Per state: "
+            "relies on, but cheaper to measure. From the state and up to 2 recorded states before it, like the planner. The goal is the recorded state 5 steps later. Per state: "
             "the distance of each predicted and each real outcome to the goal, and the correlation of the two orders (equal distances share "
             "their rank), averaged over states whose real distances are not all equal. 1 = same order, 0 = unrelated, −1 = reversed.",
     "latex": r"d_a=\lVert \hat z(s,a)-z_g\rVert^2,\ \ d^{*}_a=\lVert z(s,a)-z_g\rVert^2,\qquad"

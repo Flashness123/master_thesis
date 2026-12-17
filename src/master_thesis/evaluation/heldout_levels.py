@@ -17,7 +17,7 @@ planning: can the model play levels it has never seen?
 events: does the model foresee the small things that decide the game? (needs a grid predictor)
   It doesn't play. It looks directly into the model's imagination at the moments that decide the game. Take the move where the solution
   steps onto a rotator:
-  1. From the frame before that move, the model imagines all four moves (up, down, left, right).
+  1. From the frame before that move (and, like the planner, the real frames before it), the model imagines all four moves (up, down, left, right).
   2. In reality, stepping onto the rotator turns the key in the key box at the top of the screen.
   3. Two questions:
      - Does the imagined key box change like the real one? Error 1 = the model imagines no change at all; 0 = exactly right.
@@ -111,10 +111,11 @@ def main() -> None:
       # the frame numbers of a solution's waypoints: every 5th frame, plus the last one (the level completed) if it isn't one already; e.g. 23 frames -> [5, 10, 15, 20, 22]
       waypoints = lambda count: list(range(parameters.waypoint_every, count, parameters.waypoint_every)) + ([count - 1] if (count - 1) % parameters.waypoint_every else [])
 
-      def attempt(episode, observation, target):
+      def attempt(episode, observation, target, played):
         """Let the planner play towards one waypoint, from wherever the game is now, for at most 15 moves (3 plans). Reached when the game's facts
-        equal the solution's at the waypoint. Returns (reached or not, the game's observation afterwards, the facts its closest state still got wrong)."""
-        grid, planner, steps = grid_of(observation), la.ExhaustivePlanner(net, info["img_size"], episode["grids"][target], parameters), 0  # a new planner whose goal is the waypoint's frame
+        equal the solution's at the waypoint. played: the frames and moves before the current frame, so the planner starts with the real history.
+        Returns (reached or not, the game's observation afterwards, the facts its closest state still got wrong, the frames and moves played so far)."""
+        grid, planner, steps = grid_of(observation), la.ExhaustivePlanner(net, info["img_size"], episode["grids"][target], parameters, played=played), 0  # a new planner whose goal is the waypoint's frame
         want = episode["states"][target]  # the solution's engine state at the waypoint
         wrong = lambda: [fact for state in [la.read_game_state(env._game)] for fact in FACTS if state[fact] != want[fact]]  # which facts of the game now differ from the wanted ones (empty list = reached)
         current = closest = wrong()
@@ -123,24 +124,25 @@ def main() -> None:
           grid, steps = grid_of(observation), steps + 1
           current = wrong()
           closest = current if len(current) < len(closest) else closest  # remember the state with the fewest wrong facts, for the miss report
-        return not current, observation, closest
+        return not current, observation, closest, (planner.frames, planner.moves)
 
       rows, misses, totals = [], {}, {}  # per level its counts; per kind of miss how often; per kind of stretch (all, missed)
       for level in levels:
         episode = recorded[level]
         targets = waypoints(len(episode["grids"]))  # this level's waypoints (frame numbers)
-        observation, chained = reset_at_level(env, level), 0
-        for target in targets:  # chained: from the level start, one waypoint after another, each attempt going on from where the last one ended
-          hit, observation, _ = attempt(episode, observation, target)
+        observation, chained, played = reset_at_level(env, level), 0, ((), ())
+        for target in targets:  # chained: from the level start, one waypoint after another, each attempt going on from where the last one ended (with its history)
+          hit, observation, _, played = attempt(episode, observation, target, played)
           if not hit:  # the first miss ends the chain
             break
           chained += 1
         independent = 0
         for number, target in enumerate(targets):  # independent: every waypoint on its own, from the solution's state at the previous waypoint, so one miss doesn't spoil the rest
           observation = reset_at_level(env, level)
-          for step in range(targets[number - 1] if number else 0):  # replay the solution up to the previous waypoint (the first waypoint starts at the level start)
+          replayed = targets[number - 1] if number else 0  # replay the solution up to the previous waypoint (the first waypoint starts at the level start)
+          for step in range(replayed):
             observation = env.step(GameAction.from_id(int(episode["actions"][step])))
-          hit, _, closest = attempt(episode, observation, target)
+          hit, _, closest, _ = attempt(episode, observation, target, (episode["grids"][:replayed], episode["actions"][:replayed]))  # the replayed frames and moves are the history
           independent += hit
           # what this stretch of the solution changed besides the player's place, from the facts at the previous and this waypoint, e.g. "key" or "refills_left"
           before, after = episode["states"][targets[number - 1] if number else 0], episode["states"][target]
@@ -168,7 +170,9 @@ def main() -> None:
       with torch.no_grad():  # only imagining, no training: no gradients
         to_pixels = ArcGridToPixels(info["img_size"])
         one_hot = lambda moves: torch.nn.functional.one_hot(torch.as_tensor(moves, device=device).long() - 1, la.ACTION_DIM).float()  # moves 1-4 as LeWM's 9 numbers each: move 1 -> [1, 0, 0, 0, 0, 0, 0, 0, 0], ...
-        imagine = lambda grids, moves: net.rollout_grid(grids[:, None], net.action_encoder(one_hot(moves)))  # from real grids [S, 64, 768], the grid predictor imagines K moves (1-4) ahead [S, K] -> the grid after each move [S, K, 64, 768]
+        imagine = lambda grids, moves: net.rollout_grid(grids, net.action_encoder(one_hot(moves)))  # from real grids [S, F, 64, 768] (the start frame last), the moves played in them and then the K moves (1-4) to imagine [S, F - 1 + K] -> the grid after each of the K moves [S, K, 64, 768]
+        frames = net.grid_predictor.num_frames  # like the planner, every imagination starts from the start frame and up to frames - 1 real frames before it
+        first = lambda s: max(s - frames + 1, 0)  # the oldest real frame an imagination from frame s starts from
         patch = {level: torch.cat([net.encode_grid(to_pixels(torch.as_tensor(np.stack(r["grids"][start:start + 64]), device=device))) for start in range(0, len(r["grids"]), 64)])
                  for level, r in recorded.items()}  # the encoder's grid of every recorded frame, 64 frames at a time (the "real" grids the imagination is compared with)  [frames, 64, 768]
         say(f"== {info['id']} events: grid of layer {net.grid_predictor.layer}; clock places per level: median {np.median([r['clock'].sum() for r in recorded.values()]):.0f}")
@@ -177,12 +181,12 @@ def main() -> None:
         # place is compared with the error of "nothing changes" there, separately for four kinds of places
         sums = {(kind, k): np.zeros(3) for kind in PLACE_KINDS for k in range(5)}  # per kind of place and step: [model's error, error of "nothing changes", number of places], added up over everything
         for level, r in recorded.items():
-          starts = list(range(2, len(r["actions"]) - 4))  # every state of the solution that has 5 more moves after it
+          starts = list(range(max(2, frames - 1), len(r["actions"]) - 4))  # every state of the solution that has 5 more moves after it and the full history before it
           if not starts:
             continue
           real = torch.stack([patch[level][s + 1:s + 6] for s in starts])  # the real grids of the 5 frames after each start  [S, 5, 64, 768]
           copy_error = (real - patch[level][starts][:, None]).square().mean(dim=-1).cpu().numpy()  # error of "nothing changes" (keep the start grid), per place  [S, 5, 64]
-          error = (imagine(patch[level][starts], torch.as_tensor([r["actions"][s:s + 5] for s in starts])) - real).square().mean(dim=-1).cpu().numpy()  # the model's error, imagining the solution's next 5 moves, per place  [S, 5, 64]
+          error = (imagine(torch.stack([patch[level][first(s):s + 1] for s in starts]), torch.as_tensor([r["actions"][first(s):s + 5] for s in starts])) - real).square().mean(dim=-1).cpu().numpy()  # the model's error, imagining the solution's next 5 moves, per place  [S, 5, 64]
           kinds = np.zeros((len(starts), 5, 64), int)  # which kind every place is, per start and step: 0 player, 1 event, 2 clock, 3 static
           for i, s in enumerate(starts):
             for k in range(5):
@@ -209,7 +213,7 @@ def main() -> None:
         results = {(kind, k): [] for kind in KINDS for k in range(1, 6)}  # per kind of event and how many moves ahead it is imagined: one result per event
         false_alarms, empty = {kind: [] for kind in KINDS}, {kind: 0 for kind in KINDS}
         for level, r in recorded.items():
-          plain_imagined = imagine(patch[level][r["plain"]], torch.as_tensor([[r["actions"][t]] for t in r["plain"]]))[:, 0] if r["plain"] else None  # the model's grid after each plain move (only walking), imagined from the real grid before it  [plain moves, 64, 768]
+          plain_imagined = torch.cat([imagine(patch[level][first(t):t + 1][None], torch.as_tensor([r["actions"][first(t):t + 1]]))[:, 0] for t in r["plain"]]) if r["plain"] else None  # the model's grid after each plain move (only walking), imagined from the real grids before it  [plain moves, 64, 768]
           for t, kind in enumerate(r["kinds"]):  # every move of the solution; t = its number
             if kind not in KINDS:  # only the event moves
               continue
@@ -226,8 +230,8 @@ def main() -> None:
               s = t - k + 1  # the frame the imagination starts from
               if s < 0:  # the solution doesn't go back that far
                 break
-              moves = torch.as_tensor([r["actions"][s:t] + [move] for move in la.ACTIONS])  # 4 move lists: the solution's moves up to the event, then each of the four moves as the event move  [4, k]
-              grids = imagine(patch[level][s][None].expand(4, -1, -1), moves)  # the model imagines all four from the real frame s  [4, k, 64, 768]
+              moves = torch.as_tensor([r["actions"][first(s):t] + [move] for move in la.ACTIONS])  # 4 move lists: the moves played in the real frames before s, the solution's moves up to the event, then each of the four moves as the event move  [4, s - first(s) + k]
+              grids = imagine(patch[level][first(s):s + 1][None].expand(4, -1, -1, -1), moves)  # the model imagines all four from the real frame s and the ones before it  [4, k, 64, 768]
               previous = (patch[level][s] if k == 1 else grids[0, k - 2])[places]  # the grid right before the event move: real for k = 1, else imagined (the same for all four: same moves so far)
               changes = (grids[:, k - 1][:, places] - previous).flatten(1)  # how much each of the four moves changes the event's places in the imagination  [4, event places x 768]
               solution = la.ACTIONS.index(r["actions"][t])  # which of the four is the solution's move (the one that causes the event)
@@ -258,7 +262,8 @@ def main() -> None:
           targets = list(range(5, count, 5)) + ([count - 1] if (count - 1) % 5 else [])  # the waypoints, as in the planning test
           for number, target in enumerate(targets):
             start = targets[number - 1] if number else 0  # the stretch runs from the previous waypoint (or the level start) to this one
-            grids = imagine(patch[level][start][None].expand(len(sequences), -1, -1), sequences)  # all 1,024 plans imagined from the real frame at the start  [1024, 5, 64, 768]
+            played = torch.as_tensor(r["actions"][first(start):start], device=device, dtype=sequences.dtype)  # the moves played in the real frames before the start
+            grids = imagine(patch[level][first(start):start + 1][None].expand(len(sequences), -1, -1, -1), torch.cat([played[None].expand(len(sequences), -1), sequences], dim=1))  # all 1,024 plans imagined from the real frame at the start and the ones before it  [1024, 5, 64, 768]
             place_distance = (grids - patch[level][target]).square().sum(dim=-1)  # distance of every imagined grid to the waypoint's grid, per place  [1024, 5, 64]
             place_moves = torch.cat([patch[level][start][None, None].expand(len(sequences), 1, -1, -1), grids], dim=1).diff(dim=1).square().sum(dim=-1)  # size of every imagined move, per place  [1024, 5, 64]
             solution = torch.as_tensor(r["actions"][start:target], device=device)  # the solution's moves in this stretch (5, or fewer in the last stretch)

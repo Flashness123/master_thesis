@@ -94,7 +94,7 @@ class JEPA(nn.Module):
     """
     Imagine the future autoregressively, WITH gradients (the training counterpart of rollout(), which the planner uses).
 
-    GETS:    emb          -- the real starting latents [B, T0, 192] (in training: only z0, as the planner starts from one frame).
+    GETS:    emb          -- the real starting latents [B, T0, 192], oldest first (in training: the last 1, 2 or 3 real latents before the targets).
              act_emb      -- action latents [B, T0 + K - 1, 192]: e(a_i) is the action taken in state i, one per latent to feed in.
              history_size -- the predictor sees at most this many latents; older ones drop out, exactly as in rollout().
     DOES:    predict the next latent from the last `history_size` latents and their actions, append it, repeat K times.
@@ -122,7 +122,8 @@ class JEPA(nn.Module):
     """
     Imagine grids autoregressively with the grid predictor (gradients in training, no_grad in the planner), as predict_rollout does with latents.
 
-    GETS:    grids        -- the real starting grids [B, T0, 64, 4 * 192] (normalised, encode_grid).
+    GETS:    grids        -- the real starting grids [B, T0, 64, 4 * 192], oldest first (normalised, encode_grid; the current frame and up to
+                             num_frames - 1 before it).
              act_emb      -- action latents [B, T0 + K - 1, 192]: e(a_i) is the action taken in frame i, as in predict_rollout.
              history_size -- most frames the predictor sees (None: the predictor's num_frames); older ones drop out.
     DOES:    from the last history_size grids and their actions predict the next frame's grid, append it, repeat K times.

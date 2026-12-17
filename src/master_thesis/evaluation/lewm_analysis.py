@@ -128,7 +128,7 @@ EXPERIMENT_PARAMETERS = {"full": {
   "states_per_level": 200,      # picked at random from all states of the level's episodes
   "windows_per_level": 50,      # rollout windows: 13 recorded states in a row (history - 1 before the rollout start, the start, 10 after it)
   "goal_ahead": 5,              # action_ranking: the goal is the recorded state this many steps later
-  "history": 3,                 # counterfactual_actions and multi_step_rollout: most real frames they predict from (the state and the ones before it; never more than the model's history_size)
+  "history": 3,                 # counterfactual_actions, multi_step_rollout, action_ranking and the planners: most real frames they predict from (the state and the ones before it; never more than the model's predictor sees)
   # state_probes and state_aliasing
   "probe_steps": 2000,          # training steps (batches of 256) on seen_train
   "probe_adapt_steps": 300,     # fine-tuning steps on the validation adapt half
@@ -659,7 +659,7 @@ def encode_actions(context: AnalysisContext):
 def predict_next_latent(context: AnalysisContext, latents, actions):
   """
   Predict the latent after the last action from real latents [N, frames, 192] and the action ids (1-4) taken in them [N, frames].
-  With one frame this is the planner's first step; with more, the predictor also sees the real history before it.
+  With one frame this is the planner's first step at a level start; with more, the predictor also sees the real history before it.
   """
   device, encoded_actions = context.parameters.device, encode_actions(context)
   predictions = [context.model.predict(torch.as_tensor(latents[start:start + BATCH_SIZE], device=device), encoded_actions[torch.as_tensor(np.asarray(actions[start:start + BATCH_SIZE], dtype=np.int64) - 1, device=device)])[:, -1].float().cpu()
@@ -691,10 +691,13 @@ def train_probe(inputs, targets, outputs: int, steps: int, seed: int, device: st
 
 class CemPlanner:
   """
-  Plan with the world model, as LewmRolloutPlanner does: tries many action sequences, the model imagines where each one leads, and we play the first replan_every actions
+  Plan with the world model, as LewmRolloutPlanner does: tries many action sequences, the model imagines where each one leads, and we play the first replan_every actions.
+  The model starts from the current frame and the real frames before it (at most parameters.history, never more than its predictor sees; fewer
+  at a level start), with the moves played in them. act() keeps every frame it gets and every move it returns (frames, moves); played hands over
+  the frames and moves from before the first act(), e.g. (planner.frames, planner.moves) of the previous target's planner.
   """
 
-  def __init__(self, model, img_size: int, goal_grid, parameters):
+  def __init__(self, model, img_size: int, goal_grid, parameters, played=((), ())):
     import gymnasium as gym
     from types import SimpleNamespace
 
@@ -703,40 +706,48 @@ class CemPlanner:
     from master_thesis.training.lewm import ArcGridToPixels
 
     self.device, self.replan_every = parameters.device, min(parameters.replan_every, parameters.horizon)
+    self.history = min(parameters.history, model.predictor.pos_embedding.shape[1])  # most real frames a plan starts from
+    self.frames, self.moves = [np.asarray(grid).reshape(-1) for grid in played[0]], [int(move) for move in played[1]]  # the real frames so far and the move (1-4) played in each; the newest frame's move is still to come
     self.to_pixels = ArcGridToPixels(img_size)
-    self.goal = self.pixels(goal_grid)
+    self.goal = self.pixels([goal_grid])
     self.dummy_action = torch.zeros(1, 1, ACTION_DIM, device=parameters.device)  # JEPA.get_cost needs an action entry; the imagined plan replaces it
     self.queue = []  # the actions of the current plan still to play
     pad = lambda candidates: torch.nn.functional.pad(candidates, (0, ACTION_DIM - candidates.shape[-1]))  # 4 moves (one-hot) -> LeWM's 9 numbers
 
     def cost(info, candidates):
-      costs = model.get_cost(info, pad(candidates))  # imagines every candidate plan; fills info["predicted_emb"] and info["goal_emb"]
+      real = info["pixels"].shape[2]  # real frames the plans start from
+      costs = model.get_cost(info, torch.cat([self.past.expand(*candidates.shape[:2], -1, -1), pad(candidates)], dim=2))  # the moves played in the real frames before the current one, then the plan; fills info["predicted_emb"] and info["goal_emb"]
       if parameters.cost_on == "end":
         return costs
-      distance = (info["predicted_emb"][:, :, 1:] - info["goal_emb"][:, None, -1:]).square().sum(dim=-1)  # distance to the goal after move 1, 2, ...
+      distance = (info["predicted_emb"][:, :, real:] - info["goal_emb"][:, None, -1:]).square().sum(dim=-1)  # distance to the goal after move 1, 2, ... (the first `real` latents are the real frames)
       return distance.min(dim=-1).values
 
     self.solver = CategoricalCEMSolver(cost=SimpleNamespace(get_cost=cost), num_samples=parameters.samples, n_steps=parameters.iterations, topk=parameters.topk, device=parameters.device, seed=parameters.seed)
     self.solver.configure(action_space=gym.spaces.Discrete(len(ACTIONS)), n_envs=1, config=SimpleNamespace(horizon=parameters.horizon, action_block=1))
 
-  def pixels(self, grid):
-    return self.to_pixels(torch.as_tensor(np.asarray(grid).reshape(1, -1), device=self.device))[None]  # with a batch and a time axis of 1
+  def pixels(self, grids):
+    return self.to_pixels(torch.as_tensor(np.stack([np.asarray(grid).reshape(-1) for grid in grids]), device=self.device))[None]  # with a batch axis  [1, frames, 3, img, img]
 
   @torch.no_grad()
   def act(self, grid) -> int:
     """Return the next action (1-4) for the current grid; make a new plan when the old one is used up."""
+    self.frames.append(np.asarray(grid).reshape(-1))
     if not self.queue:
-      plan = self.solver.solve({"pixels": self.pixels(grid), "goal": self.goal, "action": self.dummy_action})
+      real = min(self.history, len(self.frames))  # the current frame and up to history - 1 before it
+      self.past = torch.nn.functional.one_hot(torch.as_tensor(self.moves[len(self.moves) - real + 1:], dtype=torch.long, device=self.device) - 1, ACTION_DIM).float()[None, None]  # the moves played in them, as LeWM's 9 numbers  [1, 1, real - 1, 9]
+      plan = self.solver.solve({"pixels": self.pixels(self.frames[-real:]), "goal": self.goal, "action": self.dummy_action})
       self.queue = [int(action) + 1 for action in plan["actions"][0, :self.replan_every, 0]]  # the solver counts actions from 0
-    return self.queue.pop(0)
+    self.moves.append(self.queue.pop(0))
+    return self.moves[-1]
 
 
 class ExhaustivePlanner:
   """
   Plan like CemPlanner, but try every action sequence instead of sampling some: with 4 moves and a horizon of 5 there
   are only 4^5 = 1,024 sequences, fewer than CEM evaluates (samples x iterations). The model imagines all of them from
-  the current frame, the cheapest one under the same cost as CemPlanner (closest approach to the goal, or the last
-  imagined state: cost_on) is played for replan_every moves, then it plans again.
+  the current frame and the real frames before it (history, frames, moves and played as in CemPlanner), the cheapest one
+  under the same cost as CemPlanner (closest approach to the goal, or the last imagined state: cost_on) is played for
+  replan_every moves, then it plans again.
   Why: CEM's plan is the most frequent elite move at each step, which can be a sequence it never tried, and it changes
   with the random seed. This planner returns the exact best sequence under the model's cost, the same every time, so
   its failures are the model's and not the search's. The number of sequences grows as 4^horizon (65,536 for 8 moves),
@@ -745,7 +756,7 @@ class ExhaustivePlanner:
   closer to the goal, then to the first one in the enumeration.
   How far an imagined state is from the goal (parameters.distance):
     "latent"  the squared difference between the imagined state latent z and the goal frame's z (as CemPlanner).
-    "grid"    for the patch world model (a run trained with extensions.patch_joint). The current frame and the goal frame are
+    "grid"    for the patch world model (a run trained with extensions.patch_joint). The real frames and the goal frame are
               turned into grids (64 places, 768 numbers each). For every plan the grid predictor imagines the grid after move 1,
               2, ..., 5. An imagined grid's distance to the goal grid: for each place the squared difference of its 768 numbers,
               added up over the 64 places. A place that already looks like the goal's adds about 0; a place that differs (the
@@ -757,7 +768,7 @@ class ExhaustivePlanner:
               "steady" it counts almost nothing, and the places that only change when something happens decide.
   """
 
-  def __init__(self, model, img_size: int, goal_grid, parameters):
+  def __init__(self, model, img_size: int, goal_grid, parameters, played=((), ())):
     from master_thesis.training.lewm import ArcGridToPixels
 
     self.model, self.device, self.cost_on = model, parameters.device, parameters.cost_on
@@ -766,8 +777,10 @@ class ExhaustivePlanner:
     if self.distance == "grid" and getattr(model, "grid_predictor", None) is None:  # the grid distance needs a grid predictor; an S+D+T model has none
       raise ValueError("distance 'grid' needs a model trained with extensions.patch_joint (model.grid_predictor)")
     self.replan_every = min(parameters.replan_every, parameters.horizon)
+    self.history = min(parameters.history, model.grid_predictor.num_frames if self.distance == "grid" else model.predictor.pos_embedding.shape[1])  # most real frames a plan starts from (runs before 17 Dec: the grid predictor saw 1)
+    self.frames, self.moves = [np.asarray(grid).reshape(-1) for grid in played[0]], [int(move) for move in played[1]]  # the real frames so far and the move (1-4) played in each; the newest frame's move is still to come
     self.to_pixels = ArcGridToPixels(img_size)
-    self.goal = self.pixels(goal_grid)
+    self.goal = self.pixels([goal_grid])
     if self.distance == "grid":  # the goal frame's grid [64, 768]; computed once here, because a planner is made per waypoint and its goal never changes
       with torch.no_grad():
         self.goal_grid = model.encode_grid(self.goal[0])[0]
@@ -776,20 +789,23 @@ class ExhaustivePlanner:
     self.sequences = torch.tensor(list(itertools.product(range(len(ACTIONS)), repeat=parameters.horizon)), device=parameters.device)  # all plans: every combination of 5 moves out of the 4 (numbered 0-3 here), 4^5 = 1,024 rows: [0,0,0,0,0], [0,0,0,0,1], ..., [3,3,3,3,3]  [1024, 5]
     self.candidates = torch.nn.functional.pad(torch.nn.functional.one_hot(self.sequences, len(ACTIONS)).float(), (0, ACTION_DIM - len(ACTIONS)))[None] # the same plans in the form the action encoder reads: each move as LeWM's 9 numbers (one-hot over the 7 action types, then a click's x and y, here 0)  [1, 1024, 5, 9]
 
-  def pixels(self, grid):
-    return self.to_pixels(torch.as_tensor(np.asarray(grid).reshape(1, -1), device=self.device))[None]  # with a batch and a time axis of 1
+  def pixels(self, grids):
+    return self.to_pixels(torch.as_tensor(np.stack([np.asarray(grid).reshape(-1) for grid in grids]), device=self.device))[None]  # with a batch axis  [1, frames, 3, img, img]
 
   @torch.no_grad()
   def act(self, grid) -> int:
     """Return the next action (1-4) for the current grid; make a new plan when the old one is used up."""
+    self.frames.append(np.asarray(grid).reshape(-1))
     if not self.queue:
       count = len(self.sequences)
+      real = min(self.history, len(self.frames))  # the current frame and up to history - 1 before it
+      past = torch.nn.functional.one_hot(torch.as_tensor(self.moves[len(self.moves) - real + 1:], dtype=torch.long, device=self.device) - 1, ACTION_DIM).float()[None, None]  # the moves played in them, as LeWM's 9 numbers  [1, 1, real - 1, 9]
       if self.distance == "grid":  # patch world model: imagine all 1,024 plans on the grid
-        start = self.model.encode_grid(self.pixels(grid)[0])  # the grid of the frame we are in now: 64 places x 768 numbers  [1, 64, 768]
-        actions = self.model.action_encoder(self.candidates[0])  # every plan as 5 action latents, one per move  [1024, 5, 192]
-        # the grid predictor imagines all plans at once, each starting from the same current grid and feeding its own prediction back in after
+        start = self.model.encode_grid(self.pixels(self.frames[-real:])[0])  # the grids of the real frames, the one we are in now last: 64 places x 768 numbers each  [real, 64, 768]
+        actions = self.model.action_encoder(torch.cat([past[0].expand(count, -1, -1), self.candidates[0]], dim=1))  # every plan as action latents: the moves played in the real frames before the current one, then its 5 moves  [1024, real - 1 + 5, 192]
+        # the grid predictor imagines all plans at once, each starting from the same real grids and feeding its own prediction back in after
         # every move -> for every plan the grid after move 1, 2, 3, 4, 5  [1024, 5, 64, 768]
-        imagined = self.model.rollout_grid(start[:, None].expand(count, -1, -1, -1), actions)
+        imagined = self.model.rollout_grid(start[None].expand(count, -1, -1, -1), actions)
         change_rate = self.model.grid_predictor.change_rate  # per place: how often it changed from one move to the next in training (step bar ~1, walls ~0)  [64]
         weight = 1 - change_rate if self.patch_tokens == "steady" else torch.ones_like(change_rate)  # how much each place counts in the distance  [64]
         # how far each imagined grid is from the goal grid: per place the squared difference of its 768 numbers, times the place's weight,
@@ -797,23 +813,24 @@ class ExhaustivePlanner:
         grid_distance = ((imagined - self.goal_grid).square().sum(dim=-1) * weight).sum(dim=-1)
         # how big one move usually is on the grid: the distance between every imagined grid and the one before it (all 1,024 x 5 imagined moves),
         # and of those the median, leaving out the moves that change almost nothing (walking into a wall)
-        grid_moves = ((torch.cat([start[:, None].expand(count, -1, -1, -1), imagined], dim=1).diff(dim=1).square().sum(dim=-1)) * weight).sum(dim=-1).flatten()
+        grid_moves = ((torch.cat([start[-1][None, None].expand(count, -1, -1, -1), imagined], dim=1).diff(dim=1).square().sum(dim=-1)) * weight).sum(dim=-1).flatten()
         one_move = grid_moves[grid_moves > 1e-3 * grid_moves.max()].median()
         # every distance in moves ("this plan comes within 2.1 moves of the goal"). Dividing all plans by the same number cannot make one plan
         # better than another, except between plans whose costs differ only by rounding noise in the last digits (plans that share their first
         # moves). The branch that produced the paper's numbers divides, and without it the planner chose a different plan in 1 of 8 checks
         distance = grid_distance / one_move.clamp(min=1e-8)
       else:
-        info = {name: value.unsqueeze(1).expand(1, count, *value.shape[1:]) for name, value in (("pixels", self.pixels(grid)), ("goal", self.goal), ("action", self.dummy_action))}  # the same start for every sequence, as CategoricalCEMSolver passes it
-        self.model.get_cost(info, self.candidates)  # imagines every sequence at once; fills info["predicted_emb"] and info["goal_emb"]
-        distance = (info["predicted_emb"][:, :, 1:] - info["goal_emb"][:, None, -1:]).square().sum(dim=-1)[0]  # distance to the goal after move 1, 2, ...  [4^horizon, horizon]
+        info = {name: value.unsqueeze(1).expand(1, count, *value.shape[1:]) for name, value in (("pixels", self.pixels(self.frames[-real:])), ("goal", self.goal), ("action", self.dummy_action))}  # the same start for every sequence, as CategoricalCEMSolver passes it
+        self.model.get_cost(info, torch.cat([past.expand(1, count, -1, -1), self.candidates], dim=2))  # imagines every sequence at once (after the moves already played); fills info["predicted_emb"] and info["goal_emb"]
+        distance = (info["predicted_emb"][:, :, real:] - info["goal_emb"][:, None, -1:]).square().sum(dim=-1)[0]  # distance to the goal after move 1, 2, ... (the first `real` latents are the real frames)  [4^horizon, horizon]
       cost = distance.min(dim=-1).values if self.cost_on == "path" else distance[:, -1]  # each plan's cost: its closest approach to the goal over the 5 moves ("path"), or where it ends ("end")  [1024]
       # the cheapest plan wins; among plans with exactly the same cost, the one that ends closer to the goal, then the first in the list. Done with
       # two sorts: first all plans by where they end, then that order by cost with a stable sort, which keeps the end order among equal costs
       by_end = torch.argsort(distance[:, -1], stable=True)
       best = by_end[torch.argsort(cost[by_end], stable=True)[0]]
       self.queue = [int(action) + 1 for action in self.sequences[best, :self.replan_every]]  # play the winner's first 5 moves (replan_every), then plan again; moves 0-3 here are the game's ACTION1-4
-    return self.queue.pop(0)
+    self.moves.append(self.queue.pop(0))
+    return self.moves[-1]
 
 
 #####################################
@@ -1142,7 +1159,7 @@ def one_step_prediction(context: AnalysisContext, split: str):
 
   Data: the split's picked states that have a recorded next state, with the action that was taken there.
   How: encode the state, let the predictor predict the next latent from this one frame and the action (as the
-  planner's first step does: only one real frame, no history), and compare it with the encoded real next state.
+  planner's first step at a level start: only one real frame, no history), and compare it with the encoded real next state.
   counterfactual_actions predicts the same with up to 3 real frames, so for the recorded action the two together show
   what real history adds. prediction_error is the squared difference, averaged over
   the 192 latent numbers (prediction_error). As a baseline we pretend nothing changes and compare the current latent
@@ -1257,7 +1274,7 @@ def multi_step_rollout(context: AnalysisContext, split: str):
   How: give the model the start state and the actions. It predicts one step at a time and always uses its own
   predictions as the history for the next step (it looks at its last history_size latents, like the planner): its
   history is gathered by itself. This is done 3 times on the same windows: from the start state alone (subsets k1 ..
-  k10, the planner's situation: it only gets the current frame) and with the 1 or 2 real states before it as well
+  k10, the planner's situation at a level start) and with the 1 or 2 real states before it as well
   (k1_real2 .. k10_real3, like val/rollout_k*_real2/3 in training). The difference is what real history adds.
   After 1, 3, 5 and 10 steps we compare the prediction with the real state at that point (prediction_error). The
   baseline is "the start state never changed" (copy_error), and error_ratio = prediction_error / copy_error. All step
@@ -1340,14 +1357,14 @@ def cem_planning(context: AnalysisContext, split: str):
     def play_towards(targets, budget):  # from the level start, plan towards each target in turn, with at most `budget` actions per target
       observation = reset_at_level(env, level)
       grid = np.asarray(observation.frame[-1], dtype=np.uint8).reshape(-1)
-      played, reached = 0, 0
+      played, reached, history = 0, 0, ((), ())
       for target in targets:
-        planner, steps = CemPlanner(context.model, context.info["img_size"], target, parameters), 0
+        planner, steps = CemPlanner(context.model, context.info["img_size"], target, parameters, played=history), 0  # the frames and moves before this target carry over, so the model plans with the real history
         while classify_change(grid, target) == "mechanics" and steps < budget and observation.state not in (GameState.GAME_OVER, GameState.WIN):
           observation = env.step(GameAction.from_id(planner.act(grid)))
           grid = np.asarray(observation.frame[-1], dtype=np.uint8).reshape(-1)
           steps += 1
-        played += steps
+        played, history = played + steps, (planner.frames, planner.moves)
         if classify_change(grid, target) == "mechanics":  # missed this target: stop
           break
         reached += 1
@@ -1378,7 +1395,8 @@ def action_ranking(context: AnalysisContext, split: str):
   Does the predictor rank the 4 actions by "which brings me closer to the goal" like the real game does?
 
   This is what the planner relies on, but it is much cheaper to measure than planning itself. So it predicts like the
-  planner: from one real frame, without history (the planner only gets the current frame).
+  planner: from the state and the recorded states before it (up to the history parameter, fewer at an episode start, as
+  in counterfactual_actions), with the actions really taken there.
   Data: the split's picked states that have a recorded state 5 (goal_ahead) steps later in their episode; that later
   state is the goal.
   How: for every action, the distance to the goal's latent, once from the predicted outcome and once from the real
@@ -1393,7 +1411,14 @@ def action_ranking(context: AnalysisContext, split: str):
     return []
   count = int(selected.sum())
   goals = latents["goal"][selected][:, None]
-  predicted = predict_next_latent(context, np.repeat(latents["state"][selected], len(ACTIONS), axis=0)[:, None], np.tile(ACTIONS, count)[:, None]).reshape(count, len(ACTIONS), -1)
+  sequence = np.repeat(np.concatenate([latents["history"], latents["state"][:, None]], axis=1)[selected], len(ACTIONS), axis=0)  # per (state, action) its real latents, oldest first  [N * 4, history, 192]
+  taken = np.concatenate([np.repeat(evaluation_set.arrays["history_action"][selected], len(ACTIONS), axis=0), np.tile(ACTIONS, count)[:, None]], axis=1)  # the recorded actions, then the tried one  [N * 4, history]
+  frames = np.repeat(np.minimum(evaluation_set.states.history_frames.to_numpy()[selected], context.info["history_size"]), len(ACTIONS))  # real frames per (state, action)
+  predicted = np.zeros((len(sequence), goals.shape[-1]), np.float32)
+  for length in np.unique(frames):  # predicted together in groups with the same number of real frames
+    rows = frames == length
+    predicted[rows] = predict_next_latent(context, sequence[rows][:, -length:], taken[rows][:, -length:])
+  predicted = predicted.reshape(count, len(ACTIONS), -1)
   predicted_distance, real_distance = ((predicted - goals) ** 2).sum(axis=-1), ((latents["outcome"][selected] - goals) ** 2).sum(axis=-1)  # per state and action: squared distance to the goal
 
   rank = lambda distance: (distance[:, None, :] < distance[:, :, None]).sum(axis=-1) + ((distance[:, None, :] == distance[:, :, None]).sum(axis=-1) + 1) / 2  # rank 1-4 per state; equal distances share their rank (two blocked moves: 1, 2.5, 2.5, 4)
