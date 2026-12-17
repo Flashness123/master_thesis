@@ -121,8 +121,8 @@ td.better { font-weight: 600; }
 "use strict";
 const DATA = JSON.parse(document.getElementById("lewm-data").textContent);
 const C = Object.fromEntries(DATA.columns.map((name, index) => [name, index]));  // column -> position in a metric row
-const SPLITS = ["seen_train", "seen_val", "unseen"];
-const SPLIT_LABEL = {seen_train: "seen train", seen_val: "seen val", unseen: "unseen", all: "all states"};
+const SPLITS = ["seen_train", "seen_val", "validation"];
+const SPLIT_LABEL = {seen_train: "seen train", seen_val: "seen val", validation: "validation", all: "all states"};
 const CK_COLOR = ["--ck-a", "--ck-b"];
 const key = (...parts) => parts.join("|");
 for (const ck of DATA.checkpoints) {  // metric rows by experiment | metric | split | level | subset
@@ -280,7 +280,7 @@ function splitBars(container, view) {
 const ROLLOUT_K = [1, 3, 5, 10];
 const OVERVIEW = [
   {label: "Variance kept within levels", info: "latent_variance/within_level_share", experiment: "latent_variance", metric: "within_level_share", better: "higher"},
-  {label: "Move read from the latent change", info: "action_decoding/balanced_accuracy", experiment: "action_decoding", metric: "balanced_accuracy", subset: split => split === "unseen" ? "zero_shot" : "probe", better: "higher", note: "chance 0.25"},
+  {label: "Move read from the latent change", info: "action_decoding/balanced_accuracy", experiment: "action_decoding", metric: "balanced_accuracy", subset: split => split === "validation" ? "zero_shot" : "probe", better: "higher", note: "chance 0.25"},
   {label: "Close states behave differently", info: "state_aliasing/effect_mismatch", experiment: "state_aliasing", metric: "effect_mismatch", subset: "same_level", better: "lower", note: "nearest, same level"},
   {label: "One-step error ratio (game changes)", info: "one_step_prediction/error_ratio", experiment: "one_step_prediction", metric: "error_ratio", subset: "mechanics", better: "lower"},
   {label: "Rollout error ratio after 10 steps", info: "multi_step_rollout/error_ratio", experiment: "multi_step_rollout", metric: "error_ratio", subset: "k10", better: "lower", note: "1 real frame"},
@@ -292,7 +292,7 @@ const OVERVIEW = [
 const VIEWS = {
   encoder: [
     {type: "bars", title: "Can the move be read from how the latent changes?", info: "action_decoding/balanced_accuracy", experiment: "action_decoding", metric: "balanced_accuracy", range: [0, 1], y: "balanced accuracy",
-     reference: {y: 0.25, label: "chance"}, items: [{label: "trained probe", subset: split => split === "unseen" ? "zero_shot" : "probe"}, {label: "fine-tuned", subset: split => split === "unseen" ? "adapted" : null}]},
+     reference: {y: 0.25, label: "chance"}, items: [{label: "trained probe", subset: split => split === "validation" ? "zero_shot" : "probe"}, {label: "fine-tuned", subset: split => split === "validation" ? "adapted" : null}]},
     {type: "bars", title: "Do states that look close behave the same?", info: "state_aliasing/effect_mismatch", experiment: "state_aliasing", metric: "effect_mismatch", range: [0, 1], y: "pairs with a different effect",
      subtitle: "Share of (state, neighbour, move) where the move does something different. Nearest neighbours should disagree much less often than random ones.",
      items: [{label: "nearest, same level", subset: "same_level"}, {label: "random, same level", subset: "same_level_random"}, {label: "nearest, other levels", subset: "other_levels"}, {label: "random, other levels", subset: "other_levels_random"}]},
@@ -335,18 +335,18 @@ const VIEWS = {
       {label: "Moves per goal attempt", info: "cem_planning/steps", experiment: "cem_planning", metric: "steps", better: "lower"},
       {label: "Waypoints reached", info: "cem_planning/waypoints_reached_fraction", experiment: "cem_planning", metric: "waypoints_reached_fraction", subset: "waypoints", better: "higher"}]},
   ],
-  generalization: [{type: "gaps", kind: "share"}, {type: "gaps", kind: "ratio"}, {type: "probes", unseenOnly: true}],
+  generalization: [{type: "gaps", kind: "share"}, {type: "gaps", kind: "ratio"}, {type: "probes", validationOnly: true}],
 };
 // Split gaps in two charts, one unit each: values between 0 and 1 (or -1 and 1) as plain differences, error ratios as % change (a % of a value near 0 explodes)
 const GAPS = {
   share: {title: "Split gaps: accuracies and shares", relative: false,
-    subtitle: "Difference to the earlier split: seen val − seen train (memorization) and unseen − seen val (transfer to new levels). All lie between 0 and 1 (Spearman: −1 and 1). "
+    subtitle: "Difference to the earlier split: seen val − seen train (memorization) and validation − seen val (transfer to new levels). All lie between 0 and 1 (Spearman: −1 and 1). "
       + "A fall is worse, except for \"close states behave differently\". Always over all levels.",
     items: [["Move read from the latent change", "action_decoding/balanced_accuracy/probe"], ["Variance kept within levels", "latent_variance/within_level_share/all"],
             ["Close states behave differently", "state_aliasing/effect_mismatch/same_level"], ["CEM goals reached", "cem_planning/success_rate/all"],
             ["Action ranking (Spearman)", "action_ranking/spearman/all"]]},
   ratio: {title: "Split gaps: error ratios", relative: true,
-    subtitle: "Change from the earlier split in % of its value there: seen val vs seen train (memorization) and unseen vs seen val (transfer to new levels). A rise is worse. Always over all levels.",
+    subtitle: "Change from the earlier split in % of its value there: seen val vs seen train (memorization) and validation vs seen val (transfer to new levels). A rise is worse. Always over all levels.",
     items: [["One-step error ratio (game changes)", "one_step_prediction/error_ratio/mechanics"], ["Counterfactual error ratio", "counterfactual_actions/error_ratio/all"],
             ["Rollout error ratio, k = 10", "multi_step_rollout/error_ratio/k10"], ["Rollout error ratio, k = 10, 3 real frames", "multi_step_rollout/error_ratio/k10_real3"]]},
 };
@@ -358,7 +358,7 @@ function renderTiles(parent, items, title) {
   for (const item of items) {
     if (!cks.some(ck => SPLITS.some(split => value(item, ck, split)))) continue;  // e.g. the similarity to a compared checkpoint, only with --compare-to
     const main = value(item, cks[0], "seen_val");
-    const others = ["seen_train", "unseen"].map(split => `${SPLIT_LABEL[split]} ${format(value(item, cks[0], split)?.value)}`).join(" · ");
+    const others = ["seen_train", "validation"].map(split => `${SPLIT_LABEL[split]} ${format(value(item, cks[0], split)?.value)}`).join(" · ");
     const tile = el("div", {class: "tile"}, el("div", {class: "label"}, document.createTextNode(item.label), infoButton(item.info)),
       item.note ? el("div", {class: "note", text: item.note}) : null,
       el("div", {class: "value"}, document.createTextNode(format(main?.value)), el("small", {text: "seen val"})),
@@ -422,11 +422,11 @@ function renderProbes(parent, view) {
     const name = row[C.metric];
     if (row[C.experiment] === "state_probes" && /\/(balanced_accuracy|mae)$/.test(name) && !facts.includes(name)) facts.push(name);
   }
-  const columns = view.unseenOnly
-    ? [["unseen", "zero_shot", "zero-shot"], ["unseen", "adapted", "fine-tuned"], ["unseen", "adapted_minus_zero_shot", "gain from fine-tuning"], ["unseen", "level_baseline", "level baseline"]]
+  const columns = view.validationOnly
+    ? [["validation", "zero_shot", "zero-shot"], ["validation", "adapted", "fine-tuned"], ["validation", "adapted_minus_zero_shot", "gain from fine-tuning"], ["validation", "level_baseline", "level baseline"]]
     : [["seen_train", "probe", "seen train"], ["seen_val", "probe", "seen val"], ["seen_val", "level_baseline", "level baseline"], ["seen_val", "global_baseline", "global baseline"]];
-  const shell = card(view.unseenOnly ? "Probes on levels the model never saw" : "Which facts can be read from the latent?", view.unseenOnly ? "state_probes/x/balanced_accuracy" : "state_probes/x/balanced_accuracy",
-    view.unseenOnly ? "Zero-shot: the probe trained on seen levels. Fine-tuned: a copy trained a little on the unseen adapt half. Tested on the unseen eval half."
+  const shell = card(view.validationOnly ? "Probes on levels the model never saw" : "Which facts can be read from the latent?", view.validationOnly ? "state_probes/x/balanced_accuracy" : "state_probes/x/balanced_accuracy",
+    view.validationOnly ? "Zero-shot: the probe trained on seen levels. Fine-tuned: a copy trained a little on the validation adapt half. Tested on the validation eval half."
                     : "Bold: the probe beats the level baseline, so the latent stores the fact itself, not just the level." + (cks.length > 1 ? " Grey: checkpoint B." : ""));
   parent.append(shell.node);
   if (!facts.length) { shell.body.append(el("p", {class: "empty", text: "No probe results for this checkpoint."})); return; }
@@ -434,14 +434,14 @@ function renderProbes(parent, view) {
   const body = el("tbody"), rows = [];
   for (const name of facts) {
     const [fact, measure] = name.split("/"), higher = measure === "balanced_accuracy";
-    if (!columns.some(([split, subset]) => cks.some(ck => metric(ck, "state_probes", name, split, subset)))) continue;  // e.g. "level" on unseen levels
+    if (!columns.some(([split, subset]) => cks.some(ck => metric(ck, "state_probes", name, split, subset)))) continue;  // e.g. "level" on validation levels
     const cells = columns.map(([split, subset]) => {
       const values = cks.map(ck => metric(ck, "state_probes", name, split, subset)?.value ?? null);
       const baseline = metric(cks[0], "state_probes", name, split, "level_baseline")?.value;
       const better = ["probe", "zero_shot", "adapted"].includes(subset) && values[0] !== null && baseline !== undefined && (higher ? values[0] > baseline : values[0] < baseline);
       return el("td", {class: "num" + (better ? " better" : "")}, document.createTextNode(format(values[0])), cks.length > 1 ? el("span", {class: "b", text: `B ${format(values[1])}`}) : null);
     });
-    const varying = metric(cks[0], "state_probes", `${fact}/varying_levels`, view.unseenOnly ? "unseen" : "seen_val")?.value;
+    const varying = metric(cks[0], "state_probes", `${fact}/varying_levels`, view.validationOnly ? "validation" : "seen_val")?.value;
     body.append(el("tr", {}, el("td", {text: fact.replaceAll("_", " ")}), el("td", {class: "secondary"}, document.createTextNode(higher ? "accuracy " : "mean abs. error "), infoButton(name)), ...cells, el("td", {class: "num", text: varying === undefined ? "–" : `${Math.round(varying * 100)}%`})));
     rows.push([fact, measure, ...columns.map(([split, subset]) => metric(cks[0], "state_probes", name, split, subset)?.value ?? null), varying ?? null]);
   }
@@ -454,7 +454,7 @@ function renderGaps(parent, kind) {
   const shell = card(spec.title, "split_gaps/x", spec.subtitle, checkpointLegend());
   parent.append(shell.node);
   const labels = spec.items.map(([label]) => label).reverse();
-  cks.forEach((ck, index) => [["val_minus_train", "seen_train"], ["unseen_minus_val", "seen_val"]].forEach(([subset, earlier], panel) => {
+  cks.forEach((ck, index) => [["val_minus_train", "seen_train"], ["validation_minus_seen_val", "seen_val"]].forEach(([subset, earlier], panel) => {
     const gaps = spec.items.map(([, name]) => {
       const gap = metric(ck, "split_gaps", name, "all", subset, "all")?.value ?? null;
       const [experiment, metricName, metricSubset] = [name.split("/")[0], name.split("/").slice(1, -1).join("/"), name.split("/").pop()];
@@ -466,12 +466,12 @@ function renderGaps(parent, kind) {
       xaxis: panel ? "x2" : "x", yaxis: panel ? "y2" : "y", ...barGeometry(cks.length, (height - 74) / spec.items.length, index), marker: {color: css(CK_COLOR[index])},
       hovertemplate: (spec.relative ? "<b>%{x:+.1f}%</b><br>%{y}<br>difference %{customdata:+.3g}" : "<b>%{x:+.3g}</b><br>%{y}") + `<extra>${cks.length > 1 ? "AB"[index] : ""}</extra>`});
   }));
-  if (!rows.some(row => row[3] !== null)) { shell.body.append(el("p", {class: "empty", text: "No split gaps: they need seen and unseen results."})); return; }
+  if (!rows.some(row => row[3] !== null)) { shell.body.append(el("p", {class: "empty", text: "No split gaps: they need seen and validation results."})); return; }
   const box = el("div"); shell.body.append(box);
   const suffix = spec.relative ? "%" : "";
   Plotly.newPlot(box, traces, layout({height, margin: {l: 260, r: 16, t: 34, b: 40}, grid: {rows: 1, columns: 2, pattern: "independent", xgap: 0.08},
     xaxis: axis({zeroline: true, zerolinewidth: 1, ticksuffix: suffix}), xaxis2: axis({zeroline: true, zerolinewidth: 1, ticksuffix: suffix}), yaxis: axis({showgrid: false}), yaxis2: axis({showgrid: false, matches: "y", showticklabels: false}),
-    annotations: [["seen val − seen train", "x domain"], ["unseen − seen val", "x2 domain"]].map(([text, xref]) => ({text, xref, yref: "paper", x: 0, y: 1.08, xanchor: "left", showarrow: false, font: {color: css("--ink"), size: 13}}))}), CONFIG);
+    annotations: [["seen val − seen train", "x domain"], ["validation − seen val", "x2 domain"]].map(([text, xref]) => ({text, xref, yref: "paper", x: 0, y: 1.08, xanchor: "left", showarrow: false, font: {color: css("--ink"), size: 13}}))}), CONFIG);
   shell.setTable([["checkpoint"], ["gap"], ["metric"], ["difference", true], ["change in %", true]], rows);
 }
 
@@ -540,7 +540,7 @@ function renderTable(parent) {
     if (!entries.has(id)) entries.set(id, {group: row[C.group], experiment: row[C.experiment], metric: row[C.metric], subset: row[C.subset], values: {}});
     entries.get(id).values[`${index}|${row[C.split]}`] = row[C.value];
   }
-  const splits = ["seen_train", "seen_val", "unseen", "all"], order = Object.keys(DATA.groups);
+  const splits = ["seen_train", "seen_val", "validation", "all"], order = Object.keys(DATA.groups);
   const list = [...entries.values()].sort((a, b) => order.indexOf(a.group) - order.indexOf(b.group) || a.experiment.localeCompare(b.experiment) || a.metric.localeCompare(b.metric) || a.subset.localeCompare(b.subset, undefined, {numeric: true}));
   const draw = () => {
     const query = search.value.trim().toLowerCase();
@@ -563,7 +563,7 @@ function renderRun(parent) {
       Object.entries(sets).map(([split, counts]) => [SPLIT_LABEL[split] || split, counts.levels, counts.states, counts.windows, counts.dropped_episodes]));
     const head = el("div", {class: "card-head"}, selected().length > 1 ? el("i", {class: "key-rect", style: `background:${css(CK_COLOR[index])}`}) : null, el("h3", {text: `${selected().length > 1 ? "AB"[index] + ": " : ""}${shortName(ck)}`}));
     const facts = [`dataset ${info.dataset} (version ${ck.dataset_version})`, `history ${info.history_size} · window ${info.window} · seed ${info.seed}`,
-      `${(ck.training_levels || []).length} training levels, ${(ck.seen_levels_evaluated || []).length} evaluated`, `unseen: ${(ck.unseen || []).join(", ") || "none"}`,
+      `${(ck.training_levels || []).length} training levels, ${(ck.seen_levels_evaluated || []).length} evaluated`, `validation: ${(ck.validation || []).join(", ") || "none"}`,
       `parameters "${ck.experiment_parameters?.name}" · evaluated ${ck.evaluated}`];
     strip.append(el("section", {class: "card"}, head, el("p", {class: "sub", text: facts.join(" · ")}), counts,
       el("div", {class: "splitdefs"}, ...SPLITS.map(split => el("span", {}, document.createTextNode(SPLIT_LABEL[split]), infoButton({title: SPLIT_LABEL[split], text: DATA.splits[split]}))))));

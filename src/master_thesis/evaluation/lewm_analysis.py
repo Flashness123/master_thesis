@@ -25,11 +25,11 @@ Every experiment runs on three groups of episodes ("splits"), so we can see whet
 was trained on:
   seen_train  episodes the model was trained on
   seen_val    other episodes of the same levels, which the model never saw during training
-  unseen      levels that were not in the training data at all (--unseen). For syn1000 these are every 50th synthetic
+  validation  levels that were not in the training data at all (--validation). For syn1000 these are every 50th synthetic
               level (57, 107, ..., 1007: the same tier mix and solution lengths as all levels), converted to their own
-              dataset syn1000_unseen; training uses syn1000_train with the other 980 levels.
+              dataset syn1000_validation; training uses syn1000_train with the other 980 levels.
 For seen_train and seen_val we recreate the exact split the training used (same dataset version, seed and fractions).
-The training's test episodes are never touched. The unseen episodes are split in two halves per level: "adapt" is only
+The training's test episodes are never touched. The validation episodes are split in two halves per level: "adapt" is only
 used to fine-tune the probes on the new levels, "eval" is where the probes are then tested.
 
 How the script works:
@@ -61,9 +61,9 @@ The experiments, in the groups the dashboard will show:
                             (ExhaustivePlanner, which tries every action sequence, exists but no experiment uses it yet)
     action_ranking          does the predictor rank the actions towards a goal like the real game does?
   generalization: what changes between known and new data?
-    split_gaps              for every metric: seen_val minus seen_train, and unseen minus seen_val
-    state_probes            its results on the unseen levels (zero-shot and fine-tuned) belong to this group
-    action_decoding         its results on the unseen levels (zero-shot and fine-tuned) belong to this group
+    split_gaps              for every metric: seen_val minus seen_train, and validation minus seen_val
+    state_probes            its results on the validation levels (zero-shot and fine-tuned) belong to this group
+    action_decoding         its results on the validation levels (zero-shot and fine-tuned) belong to this group
 Every metric row carries its group, so the dashboard can sort them without knowing the experiments.
 
 How a step changed the grid is sorted into three kinds (classify_change):
@@ -82,8 +82,8 @@ Files, below $STABLEWM_HOME/evaluation/ls20/lewm_analysis/<checkpoint>/ (overwri
   latent_maps.json    PCA and UMAP coordinates of every state with the labels to colour them by
 
 Usage:
-  python -m master_thesis.evaluation.lewm_analysis --checkpoint <run>/weights.pt --unseen syn1000_unseen
-  python -m master_thesis.evaluation.lewm_analysis --checkpoint <run>/checkpoints/weights_step100000.pt --compare-to <other run>/weights.pt --unseen syn1000_unseen
+  python -m master_thesis.evaluation.lewm_analysis --checkpoint <run>/weights.pt --validation syn1000_validation
+  python -m master_thesis.evaluation.lewm_analysis --checkpoint <run>/checkpoints/weights_step100000.pt --compare-to <other run>/weights.pt --validation syn1000_validation
 """
 
 from __future__ import annotations
@@ -110,7 +110,7 @@ ACTIONS = (1, 2, 3, 4)  # the 4 moves of ls20: ACTION1 .. ACTION4
 ACTION_NAMES = {1: "up", 2: "down", 3: "left", 4: "right"}
 DIRECTIONS = {1: (0, -1), 2: (0, 1), 3: (-1, 0), 4: (1, 0)}  # how each move changes (column, row) on the playing field
 ACTION_DIM = 9  # LeWM's action vector: 7 action types (one-hot) + the x and y of a click (training/lewm.py ArcActionEncoding)
-SPLITS = ("seen_train", "seen_val", "unseen")
+SPLITS = ("seen_train", "seen_val", "validation")
 ROLLOUT_HORIZONS = (1, 3, 5, 10)  # how many steps multi_step_rollout predicts ahead, all on the same windows
 ENERGY_BAR = (slice(61, 63), slice(13, 55))  # rows and columns of the energy bar on the 64 x 64 grid
 CHANGE_KINDS = ("none", "energy_only", "mechanics")  # how a step changed the grid (classify_change)
@@ -118,11 +118,11 @@ D = 192  # size of a latent (embed_dim of every LeWM run so far)
 BATCH_SIZE = 256  # grids or latents per pass through the model; changes only speed and memory, no result
 
 # Every setting of the experiments, chosen with --experiment-parameters.
-#   full:  about 45k states and 11k rollout windows for 100 seen and ~20 unseen levels; encoding takes about 20 minutes
+#   full:  about 45k states and 11k rollout windows for 100 seen and ~20 validation levels; encoding takes about 20 minutes
 #          on a Mac (MPS, ~290 grids per second) and a few minutes on an H100.
 #   smoke: tiny, only to check that everything runs.
 EXPERIMENT_PARAMETERS = {"full": {
-  "seed": 0,                    # for every random pick: levels, states, windows, planning episodes, the unseen adapt/eval halves
+  "seed": 0,                    # for every random pick: levels, states, windows, planning episodes, the validation adapt/eval halves
   # which states the experiments look at
   "seen_levels": 100,           # seen levels evaluated, the same for seen_train and seen_val: all real levels plus a random choice of the others (0 = all)
   "states_per_level": 200,      # picked at random from all states of the level's episodes
@@ -131,7 +131,7 @@ EXPERIMENT_PARAMETERS = {"full": {
   "history": 3,                 # counterfactual_actions and multi_step_rollout: most real frames they predict from (the state and the ones before it; never more than the model's history_size)
   # state_probes and state_aliasing
   "probe_steps": 2000,          # training steps (batches of 256) on seen_train
-  "probe_adapt_steps": 300,     # fine-tuning steps on the unseen adapt half
+  "probe_adapt_steps": 300,     # fine-tuning steps on the validation adapt half
   "knn": 10,                    # neighbours per state
   "projection_levels": [],      # latent_maps: levels that also get a map of their own
   # cem_planning
@@ -149,7 +149,7 @@ EXPERIMENT_PARAMETERS["smoke"] = {**EXPERIMENT_PARAMETERS["full"], "seen_levels"
                                   "planning_levels": 1, "goal_steps": [5], "samples": 20, "iterations": 2, "topk": 5}
 
 # The dashboard's groups and the experiments in them. state_probes appears twice: its seen-level results belong to
-# encoder, its unseen-level results to generalization.
+# encoder, its validation-level results to generalization.
 DASHBOARD_GROUPS = {"encoder": ("latent_variance", "state_probes", "action_decoding", "state_aliasing", "latent_maps", "checkpoint_similarity"),
                     "predictor": ("counterfactual_actions", "multi_step_rollout"), "world_model": ("one_step_prediction",),
                     "planning": ("cem_planning", "action_ranking"), "generalization": ("state_probes", "action_decoding", "split_gaps")}
@@ -177,9 +177,9 @@ def read_game_state(game):
   Positions are (column, row) on the 12 x 12 playing field. "Nearest" means the smallest manhatten distance away from the player.
   Returns a dict of numbers; -1 means the object does not exist (e.g. no refill left)
   """
-  from master_thesis.environments.arc_levelgen import REFILL, ROTATOR
+  from master_thesis.environments.arc_games.ls20 import REFILL, ROTATOR
 
-  cell = lambda sprite, dx=0, dy=0: ((sprite.x + dx - 4) // 5, (sprite.y + dy) // 5)  # pixel position -> cell, as arc_levelgen.spec_from_level
+  cell = lambda sprite, dx=0, dy=0: ((sprite.x + dx - 4) // 5, (sprite.y + dy) // 5)  # pixel position -> cell, as arc_games.ls20.spec_from_level
   player = cell(game.gudziatsk)
   distance = lambda target: abs(target[0] - player[0]) + abs(target[1] - player[1])  # moves needed if nothing is in the way
   nearest = lambda cells: min(cells, key=distance, default=(-1, -1))
@@ -235,8 +235,8 @@ def replay_episodes_of_level(task):
   """
   from arcengine import ActionInput, GameAction, GameState
 
-  from master_thesis.environments.arc_collection import reset_at_level
-  from master_thesis.environments.arc_levelgen import make_game
+  from master_thesis.environments.arc_games.arc_collection import reset_at_level
+  from master_thesis.environments.arc_games.levelgen import make_game
 
   game_id, level, episodes = task
   if game_id not in _WORKER_GAMES:
@@ -394,10 +394,10 @@ def rebuild_training_split(info: dict):
   return episodes, version, training_levels
 
 
-def unseen_level_episodes(specs: list[str], training_levels: set, seed: int):
+def validation_level_episodes(specs: list[str], training_levels: set, seed: int):
   """
-  Collect the episodes of the levels given with --unseen ("DATASET" or "DATASET:LEVEL,LEVEL").
-  Stops with an error if one of these levels is in the checkpoint's training data, since then it is not unseen. Each
+  Collect the episodes of the levels given with --validation ("DATASET" or "DATASET:LEVEL,LEVEL").
+  Stops with an error if one of these levels is in the checkpoint's training data, since then it is not a validation level. Each
   level's episodes are split in two halves: "adapt" for fine-tuning the probes on
   the new levels, "eval" is where they are tested.
   """
@@ -409,7 +409,7 @@ def unseen_level_episodes(specs: list[str], training_levels: set, seed: int):
       episodes = episodes[episodes.level.isin([int(level) for level in levels.split(",")])]
     seen = sorted(set(episodes.level) & training_levels)
     if seen:
-      raise ValueError(f"--unseen {spec}: levels {seen} are in the checkpoint's training data")
+      raise ValueError(f"--validation {spec}: levels {seen} are in the checkpoint's training data")
     frames.append(episodes)
   episodes = pd.concat(frames, ignore_index=True)
   part = pd.Series("eval", index=episodes.index)
@@ -464,7 +464,7 @@ def sample_states_and_windows(split: str, episodes, parameters):
 class EvaluationSet:
   """
   Model independent!
-  We build three of these: seen_train, seen_val and unseen. with usually 200 states and 50 windows of len 11. Every metric is computed on each one separately, for comparing memorization and generalization.
+  We build three of these: seen_train, seen_val and validation. with usually 200 states and 50 windows of len 11. Every metric is computed on each one separately, for comparing memorization and generalization.
     counts    how many episodes were candidates, replayed and dropped, and how many states and windows remain
     dropped   why episodes were dropped: reason -> number of episodes
     states    one row per picked state: where it comes from (dataset, episode, step, level, part), the recorded action, has_next / has_goal, next_change, history_frames (real frames up to the state, at most history), and the game state as label_player_x, label_energy
@@ -620,8 +620,8 @@ class AnalysisContext:
   parameters: argparse.Namespace
   model: torch.nn.Module
   info: dict
-  episodes: dict  # (seen_train, seen_val, unseen) for cem_planning - whole solution from paths from beginning to end
-  sets: dict  # three EvaluationSets (seen_train, seen_val, unseen), different from episodes as they dont include whole runs
+  episodes: dict  # (seen_train, seen_val, validation) for cem_planning - whole solution from paths from beginning to end
+  sets: dict  # three EvaluationSets (seen_train, seen_val, validation), different from episodes as they dont include whole runs
   latents: dict  # EvaluationSets encoded
   compare_to: tuple | None  # the --compare-to checkpoint
 
@@ -669,7 +669,7 @@ def predict_next_latent(context: AnalysisContext, latents, actions):
 
 def train_probe(inputs, targets, outputs: int, steps: int, seed: int, device: str, probe=None, class_weight=None):
   """
-  Train a small MLP probe on frozen latents, or keep training an existing one (to fine-tune it on unseen levels).
+  Train a small MLP probe on frozen latents, or keep training an existing one (to fine-tune it on validation levels).
   Every checkpoint gets the same probe (192 -> 256 -> outputs), the same optimizer and the same number of steps. For classes (outputs > 1), rare classes get a higher loss weight
   """
   torch.manual_seed(seed)
@@ -859,8 +859,8 @@ def state_probes(context: AnalysisContext):
   How the splits are used:
     - train on seen_train, test on seen_train and on seen_val. seen_val holds other episodes of the same levels, so a
       big difference means the probe learned the training states by heart instead of reading real information.
-    - test the same probes on the unseen levels ("zero_shot"): is the information stored the same way in new levels?
-    - fine-tune a copy on the unseen "adapt" half and test it again on the same unseen "eval" states ("adapted"): is
+    - test the same probes on the validation levels ("zero_shot"): is the information stored the same way in new levels?
+    - fine-tune a copy on the validation "adapt" half and test it again on the same validation "eval" states ("adapted"): is
       the information there at all, even if it is stored differently?
   Every result comes with two baselines on the same states: always guessing the most common answer (global_baseline),
   and guessing the most common answer of the state's level (level_baseline). If a probe is not better than
@@ -881,7 +881,7 @@ def state_probes(context: AnalysisContext):
     label = lambda key: states[f"label_{key}"].to_numpy()
     success = context.sets[name].outcomes.pivot(index="state", columns="action", values="success").reindex(states.state).to_numpy()  # one column per action
     every, has_goal, has_refill, has_rotator = np.ones(len(states), bool), label("goal_x") >= 0, label("refills_left") > 0, label("rotator_present") > 0
-    return {"level": ("class", states.level.to_numpy(), every & (name != "unseen")), "player_x": ("number", label("player_x"), every), "player_y": ("number", label("player_y"), every),
+    return {"level": ("class", states.level.to_numpy(), every & (name != "validation")), "player_x": ("number", label("player_x"), every), "player_y": ("number", label("player_y"), every),
             "energy": ("number", label("energy"), every), "lives": ("class", label("lives"), every),
             **{f"key_{part}": ("class", label(f"key_{part}"), every) for part in ("shape", "color", "rotation")},
             **{f"goal_{part}": ("class", label(f"goal_{part}"), has_goal) for part in ("shape", "color", "rotation")},
@@ -922,13 +922,13 @@ def state_probes(context: AnalysisContext):
 
     for split in splits:
       _, split_answers, split_known = answers[split][fact]
-      group = "generalization" if split == "unseen" else "encoder"
-      tested = split_known & (parts[split] == "eval") if split == "unseen" else split_known  # on unseen levels the probes are compared on the eval half only
+      group = "generalization" if split == "validation" else "encoder"
+      tested = split_known & (parts[split] == "eval") if split == "validation" else split_known  # on validation levels the probes are compared on the eval half only
       if not tested.any():
         continue
       truth = split_answers[tested]
-      result = {"zero_shot" if split == "unseen" else "probe": score(kind, truth, guess(probe, tested, split)), "global_baseline": score(kind, truth, np.full(len(truth), most_common))}
-      if split != "unseen":
+      result = {"zero_shot" if split == "validation" else "probe": score(kind, truth, guess(probe, tested, split)), "global_baseline": score(kind, truth, np.full(len(truth), most_common))}
+      if split != "validation":
         result["level_baseline"] = score(kind, truth, level_guess(kind, levels["seen_train"][train_known], known, levels[split][tested]))
       else:
         adapt = split_known & (parts[split] == "adapt") & (np.isin(split_answers, classes) if kind == "class" else True)  # a class the probe does not know cannot be fine-tuned on
@@ -955,8 +955,8 @@ def action_decoding(context: AnalysisContext):
   balanced_accuracy: 1 = every move recognized, 0.25 = chance. If the latent change does not depend on the direction,
   the planner cannot tell where its moves lead. The splits are used as in state_probes:
     - probe: trained on seen_train, tested on seen_train and seen_val.
-    - zero_shot: the same probe on the eval half of the unseen levels: does the same readout work in new levels?
-    - adapted: a copy fine-tuned on the unseen adapt half (probe_adapt_steps), tested on the same eval states. If
+    - zero_shot: the same probe on the eval half of the validation levels: does the same readout work in new levels?
+    - adapted: a copy fine-tuned on the validation adapt half (probe_adapt_steps), tested on the same eval states. If
       zero_shot is low, this tells why: high adapted = the move is in the latent change, but stored differently in new
       levels; low adapted = it is missing. adapted_minus_zero_shot is the difference.
   """
@@ -968,7 +968,7 @@ def action_decoding(context: AnalysisContext):
     return []
   splits = [name for name in SPLITS if name in context.sets]
 
-  def moves(name, part=None):  # latent change, move (0-3) and level of every move that changed the game (of one half of the unseen levels if part is given)
+  def moves(name, part=None):  # latent change, move (0-3) and level of every move that changed the game (of one half of the validation levels if part is given)
     evaluation_set, latents = context.sets[name], context.latents[name]
     keep = evaluation_set.outcomes.sort_values(["state", "action"]).change.to_numpy().reshape(-1, len(ACTIONS)) == "mechanics"  # per state and move
     if part is not None:
@@ -987,7 +987,7 @@ def action_decoding(context: AnalysisContext):
   guess = lambda model, change: model(torch.as_tensor((change - mean) / std, dtype=torch.float32, device=parameters.device)).argmax(dim=1).detach().cpu().numpy()
 
   def results(subset, split, truth, guessed, levels):  # balanced accuracy over all moves and per level
-    group = "generalization" if split == "unseen" else "encoder"
+    group = "generalization" if split == "validation" else "encoder"
     rows = [metric_row("action_decoding", "balanced_accuracy", split, balanced_accuracy_score(truth, guessed), len(truth), subset=subset, group=group)]
     for level in np.unique(levels):
       selected = levels == level
@@ -996,12 +996,12 @@ def action_decoding(context: AnalysisContext):
 
   rows = []
   for split in splits:
-    change, truth, levels = moves(split, "eval" if split == "unseen" else None)
+    change, truth, levels = moves(split, "eval" if split == "validation" else None)
     if not len(truth):
       continue
     probe_guess = guess(probe, change)
-    rows += results("zero_shot" if split == "unseen" else "probe", split, truth, probe_guess, levels)
-    if split != "unseen":
+    rows += results("zero_shot" if split == "validation" else "probe", split, truth, probe_guess, levels)
+    if split != "validation":
       continue
     adapt_change, adapt_move, _ = moves(split, "adapt")
     if not len(adapt_move):
@@ -1314,8 +1314,8 @@ def cem_planning(context: AnalysisContext, split: str):
   """
   from arcengine import GameAction, GameState
 
-  from master_thesis.environments.arc_collection import reset_at_level
-  from master_thesis.environments.arc_levelgen import make_game
+  from master_thesis.environments.arc_games.arc_collection import reset_at_level
+  from master_thesis.environments.arc_games.levelgen import make_game
 
   parameters = context.parameters
   episodes, versions = context.episodes[split]
@@ -1416,8 +1416,8 @@ def split_gaps(metrics: list):
   What changes between known and new data? The differences between the splits, for every metric of this checkpoint.
 
   seen_val - seen_train shows memorization: does the model do worse on episodes it was not trained on?
-  unseen - seen_val shows how well it transfers to levels it never saw.
-  For the probes, the zero-shot result on unseen levels is compared with the probe's result on the seen splits.
+  validation - seen_val shows how well it transfers to levels it never saw.
+  For the probes, the zero-shot result on validation levels is compared with the probe's result on the seen splits.
   We only compare splits of the same checkpoint (the same encoder, so even raw latent errors can be compared);
   comparing different checkpoints is left to the dashboard. Works on the metric rows of all other experiments.
   """
@@ -1425,11 +1425,11 @@ def split_gaps(metrics: list):
     return []
   table = pd.DataFrame(metrics)
   table = table[(table.level == "all") & table.split.isin(SPLITS)]
-  table.loc[table.experiment.isin(["state_probes", "action_decoding"]) & (table.subset == "zero_shot"), "subset"] = "probe"  # on unseen levels, the trained probe's result is its zero-shot result
+  table.loc[table.experiment.isin(["state_probes", "action_decoding"]) & (table.subset == "zero_shot"), "subset"] = "probe"  # on validation levels, the trained probe's result is its zero-shot result
   pivot = table.pivot_table(index=["experiment", "metric", "subset"], columns="split", values=["value", "n"], aggfunc="first")
   rows = []
   for (experiment, name, subset), entry in pivot.iterrows():
-    for later, earlier, label in (("seen_val", "seen_train", "val_minus_train"), ("unseen", "seen_val", "unseen_minus_val")):
+    for later, earlier, label in (("seen_val", "seen_train", "val_minus_train"), ("validation", "seen_val", "validation_minus_seen_val")):
       if not (pd.isna(entry.get(("value", later))) or pd.isna(entry.get(("value", earlier)))):
         rows.append(metric_row("split_gaps", f"{experiment}/{name}/{subset}", "all", entry[("value", later)] - entry[("value", earlier)], min(entry[("n", later)], entry[("n", earlier)]), subset=label))
   return rows
@@ -1444,21 +1444,21 @@ def main() -> None:
   parser = argparse.ArgumentParser(description="Measure what a trained LeWM learned about ls20: representation, dynamics, planning, generalization")
   parser.add_argument("--checkpoint", required=True, help="the weights file to evaluate, below models/lewm/ (e.g. <run>/weights.pt, <run>/checkpoints/weights_step100000.pt) or absolute")
   parser.add_argument("--compare-to", default=None, help="a second weights file; only used by checkpoint_similarity")
-  parser.add_argument("--unseen", nargs="+", default=[], help="unseen levels: DATASET or DATASET:LEVEL,LEVEL, e.g. syn1000_unseen, or human_l1-7:3 for real level 3")
+  parser.add_argument("--validation", nargs="+", default=[], help="validation levels (not trained on): DATASET or DATASET:LEVEL,LEVEL, e.g. syn1000_validation, or human_l1-7:3 for real level 3")
   parser.add_argument("--experiment-parameters", choices=list(EXPERIMENT_PARAMETERS), default="full", help="which settings of EXPERIMENT_PARAMETERS to use (smoke: tiny, only to check that everything runs)")
   parser.add_argument("--device", choices=["auto", "cpu", "cuda", "mps"], default="auto")
   parser.add_argument("--workers", type=int, default=max(1, min(8, (os.cpu_count() or 2) - 1)), help="processes that replay episodes in the game")
   cli = parser.parse_args()
   device = cli.device if cli.device != "auto" else "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
   parameters = argparse.Namespace(**EXPERIMENT_PARAMETERS[cli.experiment_parameters], device=device, workers=cli.workers, output=evaluation_dir(GAME) / "lewm_analysis")
-  splits = ["seen_train", "seen_val", *(["unseen"] if cli.unseen else [])]
+  splits = ["seen_train", "seen_val", *(["validation"] if cli.validation else [])]
 
   model, info = load_checkpoint(cli.checkpoint, device)
   print(f"checkpoint {info['id']} on {device}: trained on {info['dataset']} (window {info['window']}, seed {info['seed']})")
 
   # the seen levels we evaluate, the same for seen_train and seen_val so that their difference compares the same levels:
   # every real level (levels 1 .. NUM_REAL_LEVELS in every game version) that has training episodes, plus a random choice of the others up to seen_levels
-  from master_thesis.environments.arc_levelgen import NUM_REAL_LEVELS
+  from master_thesis.environments.arc_games.ls20 import NUM_REAL_LEVELS
 
   seen, version, training_levels = rebuild_training_split(info)
   seen_levels = sorted(set(seen.level[seen.part == "train"]))
@@ -1471,7 +1471,7 @@ def main() -> None:
   # the evaluation sets: the picked states and windows of every split, replayed in the game
   episodes, sets = {}, {}
   for split in splits:
-    episodes[split] = unseen_level_episodes(cli.unseen, training_levels, parameters.seed) if split == "unseen" else (seen[seen.part == split.removeprefix("seen_")], {info["dataset"]: version})
+    episodes[split] = validation_level_episodes(cli.validation, training_levels, parameters.seed) if split == "validation" else (seen[seen.part == split.removeprefix("seen_")], {info["dataset"]: version})
     sets[split] = build_evaluation_set(split, *episodes[split], parameters)
     print(f"{split}: {sets[split].counts}")
 
@@ -1498,7 +1498,7 @@ def main() -> None:
 
   folder = parameters.output / info["id"]
   folder.mkdir(parents=True, exist_ok=True)
-  results = {"checkpoint": info, "compare_to": compare_to[1] if compare_to else None, "evaluated": datetime.now().isoformat(timespec="seconds"), "unseen": cli.unseen,
+  results = {"checkpoint": info, "compare_to": compare_to[1] if compare_to else None, "evaluated": datetime.now().isoformat(timespec="seconds"), "validation": cli.validation,
              "experiment_parameters": {"name": cli.experiment_parameters, **{key: value for key, value in vars(parameters).items() if key != "output"}},
              "training_levels": sorted(training_levels), "seen_levels_evaluated": seen_levels, "dataset_version": version,
              "evaluation_sets": {split: {**evaluation_set.counts, "dropped": evaluation_set.dropped} for split, evaluation_set in sets.items()},

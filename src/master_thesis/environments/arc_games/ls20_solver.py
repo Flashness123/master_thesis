@@ -1,13 +1,21 @@
 """
+ ┌───────────────┐   ┌────────────────────┐   ┌──────────────────────┐   ┌───────────────┐   ┌──────────┐
+ │ 1 LEVELS      │──►│ 2 GAME VERSION     │──►│ 3 RUNS               │──►│ 4 DATASET     │──►│ 5 TRAIN  │
+ │ draw, solve,  │   │ real + synthetic   │   │ solution + walk runs │   │ JSONL → Lance │   │ lewm.py  │
+ │ keep          │   │ levels, certified  │   │ per level (JSONL)    │   │ arc_recording │   │          │
+ └───────────────┘   └────────────────────┘   └──────────────────────┘   └───────────────┘   └──────────┘
+ ^^^^^^^^^^^^^^^^^                            ^^^^^^^^^^^^^^^^^^^^^^^^
+ls20_solver.py -- steps 1 and 3 for ls20: the rules and the search behind solving and the run starts.
+
 Search-based solver for ls20 levels (tiers 1-3: no moving changers on tracks).
 
 A pure reimplementation of the ls20 rules for breadth-first search, with no arc_agi dependency, so it is fast
-and testable. It is deliberately NOT trusted on its own: arc_levelgen.certify() replays every solution in the
+and testable. It is deliberately NOT trusted on its own: levelgen.certify() replays every solution in the
 real engine and keeps a level only if that replay completes it. A rule mistake here can therefore only make us
 discard a solvable level, never ship a level with a wrong solution.
 
 Rules follow Ls20.step() / txnfzvzetn() / twkzhcfelv (push platforms) in the original game file.
-Validated by `python -m master_thesis.environments.arc_levelgen --check-real` (real levels 1-4).
+Validated by `python -m master_thesis.environments.arc_games.levelgen --game ls20 --check-real` (real levels 1-4).
 """
 
 from __future__ import annotations

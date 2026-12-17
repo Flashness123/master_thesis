@@ -1,4 +1,20 @@
 """
+ ┌───────────────┐   ┌────────────────────┐   ┌──────────────────────┐   ┌───────────────┐   ┌──────────┐
+ │ 1 LEVELS      │──►│ 2 GAME VERSION     │──►│ 3 RUNS               │──►│ 4 DATASET     │──►│ 5 TRAIN  │
+ │ draw, solve,  │   │ real + synthetic   │   │ solution + walk runs │   │ JSONL → Lance │   │ lewm.py  │
+ │ keep          │   │ levels, certified  │   │ per level (JSONL)    │   │ arc_recording │   │          │
+ └───────────────┘   └────────────────────┘   └──────────────────────┘   └───────────────┘   └──────────┘
+                                              ^^^^^^^^^^^^^^^^^^^^^^^^
+arc_collection.py -- step 3 for the real levels (test time and evaluation only): runs of a policy, recorded as JSONL.
+
+Plays a game version with a policy (random, Goose, a trained PPO) from chosen start levels and records each run, one
+JSONL file per run. With --branch-from it first replays a recorded run (e.g. a human run) up to a random point, then
+lets the policy play from there; only that part is recorded. On the real tu93 / wa30 levels this makes their test and
+evaluation data (random runs branched off the human runs). Its pieces (reset_at_level: start a local game at a level;
+record_frame: one JSONL line; collect_game: one run) are shared with synthetic_collection, levelgen and the evaluation.
+
+  python -m master_thesis.environments.arc_games.arc_collection wa30-ee6fef47 --mode offline --policy random --start-levels 1 2 3 4 5 6 7 8 9 --runs 20 --max-steps 100 --branch-from human_l1-9
+
 ARC-AGI-3 trajectory collection.
 
 The interaction structure is adapted from the ideas used in
@@ -144,7 +160,7 @@ def collect_game(game_id: str, max_steps: int, seed: int, mode: str, output_path
   `stop(observation)` returning True ends the run after that state is recorded, e.g. at the first life loss.
 
   Without `policy` the run makes its policy from `policy_name`. With `policy` it plays that object, e.g.
-  arc_synthetic_collection's SolverWalk, which needs the level; `policy_name` then only names the run.
+  arc_games.synthetic_collection's SolverWalk, which needs the level; `policy_name` then only names the run.
   """
     if max_steps < 1:
         raise ValueError("max_steps must be at least 1")
@@ -270,7 +286,7 @@ def collect_game(game_id: str, max_steps: int, seed: int, mode: str, output_path
                 print(f"{policy_name} episode ended: {observation.state.name}")
                 break
 
-            if stop is not None and stop(observation):  # the caller's end condition, e.g. the first life loss in arc_synthetic_collection
+            if stop is not None and stop(observation):  # the caller's end condition, e.g. the first life loss in arc_games.synthetic_collection
                 print(f"{policy_name} run stopped by its end condition after {actions_executed} actions")
                 break
 
