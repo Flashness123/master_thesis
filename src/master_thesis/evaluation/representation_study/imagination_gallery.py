@@ -25,7 +25,7 @@ import numpy as np
 import torch
 from PIL import Image, ImageDraw
 
-from master_thesis.environments.arc_levelgen import PALETTE
+from master_thesis.environments.arc_games.levelgen import PALETTE
 from master_thesis.evaluation.lewm_analysis import load_checkpoint
 from master_thesis.evaluation.representation_study import representations as rep
 from master_thesis.evaluation.representation_study.base_dataset import GAME

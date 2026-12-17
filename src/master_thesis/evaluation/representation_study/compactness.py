@@ -40,8 +40,8 @@ def outcomes(solutions):
   """
   from arcengine import GameAction
 
-  from master_thesis.environments.arc_collection import reset_at_level
-  from master_thesis.environments.arc_levelgen import make_game
+  from master_thesis.environments.arc_games.arc_collection import reset_at_level
+  from master_thesis.environments.arc_games.levelgen import make_game
 
   env, grid_of = make_game(GAME), lambda observation: np.asarray(observation.frame[-1], dtype=np.uint8).reshape(-1)
   rows, sequences = {"level": [], "step": [], "action": [], "start": [], "outcomes": [], "waypoint": []}, {}

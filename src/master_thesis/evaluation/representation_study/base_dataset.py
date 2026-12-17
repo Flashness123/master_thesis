@@ -43,7 +43,7 @@ CLASSES = ("floor", "wall", "player", "goal", "goal_symbol", "refill", "rotator"
 EDITS = ("player_moved", "refill_removed", "key_turned", "key_to_goal", "goal_moved", "hidden_wall")
 RELEVANT = {"player_moved": True, "refill_removed": True, "key_turned": True, "key_to_goal": True, "goal_moved": True, "hidden_wall": False}
 
-# sprite names of the ls20 game (obfuscated in the original, see environments/arc_levelgen.py), grouped into the object classes
+# sprite names of the ls20 game (obfuscated in the original, see environments/arc_games/ls20.py), grouped into the object classes
 WALL, PLAYER, GOAL, GOAL_SYMBOL, REFILL, ROTATOR, COLORER = "ihdgageizm", "sfqyzhzkij", "rjlbuycveu", "kvynsvxbpi", "npxgalaybz", "rhsxkxzdjz", "soyhouuebz"
 GOAL_PARTS = ("nszegiawib", "hoswmpiqkw", "vjotnebuqo")  # the goal's frame and markers around it
 PLATFORMS = ("lujfinsby_t", "kapcaakvb_b", "tihiodtoj_l", "yjgargdic_r")
@@ -176,8 +176,8 @@ def main() -> None:
 
   from arcengine import GameAction, GameState
 
-  from master_thesis.environments.arc_collection import reset_at_level
-  from master_thesis.environments.arc_levelgen import make_game
+  from master_thesis.environments.arc_games.arc_collection import reset_at_level
+  from master_thesis.environments.arc_games.levelgen import make_game
 
   rng = np.random.default_rng(cli.seed)
   solutions = {int(level): entry["solution"] for level, entry in json.loads((arc_environments_dir() / "ls20" / "syn1000" / "levels.json").read_text())["levels"].items()}
@@ -255,7 +255,7 @@ def main() -> None:
   arrays.update({f"goal_{name}": np.asarray(values) for name, values in goal_steps.items()})
   np.savez_compressed(out / "base.npz", **arrays)
   (out / "base.json").write_text(json.dumps({"classes": CLASSES, "edits": EDITS, "relevant": RELEVANT, "facts": fact_names, "train_levels": train,
-                                             "held_out_levels": HELD_OUT, "seed": cli.seed}, indent=1))
+                                             "validation_levels": HELD_OUT, "seed": cli.seed}, indent=1))
   kinds = np.asarray(edits["kind"])
   print(f"saved {out / 'base.npz'}: {len(states['frame'])} states ({int(np.sum(states['held_out']))} held-out), "
         + ", ".join(f"{EDITS[k]} {int((kinds == k).sum())}" for k in range(len(EDITS)))

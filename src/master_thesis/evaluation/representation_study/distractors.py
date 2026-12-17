@@ -129,8 +129,8 @@ def main() -> None:
       torch.mps.empty_cache()  # the encoders of the measurements above are gone; give their memory back before the planner needs it
     from arcengine import GameAction, GameState
 
-    from master_thesis.environments.arc_collection import reset_at_level
-    from master_thesis.environments.arc_levelgen import make_game
+    from master_thesis.environments.arc_games.arc_collection import reset_at_level
+    from master_thesis.environments.arc_games.levelgen import make_game
     from master_thesis.evaluation import lewm_analysis as la
     from master_thesis.evaluation.heldout_levels import FACTS
     from master_thesis.training.lewm import ArcGridToPixels

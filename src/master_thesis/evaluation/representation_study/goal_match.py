@@ -43,8 +43,8 @@ def walked_onto_goal(levels, solutions):
   """per held-out goal step, the frame with the player drawn on the goal cell (goal still there), with the matching and with the turned key"""
   from arcengine import GameAction
 
-  from master_thesis.environments.arc_collection import reset_at_level
-  from master_thesis.environments.arc_levelgen import make_game
+  from master_thesis.environments.arc_games.arc_collection import reset_at_level
+  from master_thesis.environments.arc_games.levelgen import make_game
   from master_thesis.evaluation.lewm_analysis import read_game_state
   from master_thesis.evaluation.representation_study.base_dataset import pixel_of, set_key
 
