@@ -14,7 +14,7 @@ validation episodes are practically equal, only new levels differ):
   - every episode of the dataset's levels, from any split
   - the levels are split once (by --seed) into fit, calibration and test levels: the ranker is fitted on the fit levels,
     its gate calibrated on the calibration levels, and the test levels stay for testing it as the paper does (same kind
-    of levels, situations never used for fitting); new levels (syn1000_unseen, real levels 5-7) are a test beyond that
+    of levels, situations never used for fitting); new levels (syn1000_validation, real levels 5-7) are a test beyond that
   - per level the same number of situations, drawn uniformly over the states that have a goal goal_ahead moves later
     (never the completion frame of a successful episode nor the last state of an episode that lost a life); situations
     that already show their goal are skipped (nothing to plan)
@@ -67,8 +67,8 @@ def label_situations_of_level(task):
   """
   from arcengine import ActionInput, GameAction, GameState
 
-  from master_thesis.environments.arc_collection import reset_at_level
-  from master_thesis.environments.arc_levelgen import make_game
+  from master_thesis.environments.arc_games.arc_collection import reset_at_level
+  from master_thesis.environments.arc_games.levelgen import make_game
   from master_thesis.evaluation.lewm_analysis import ACTIONS, classify_change, copy_game
 
   game_id, level, horizon, situations = task

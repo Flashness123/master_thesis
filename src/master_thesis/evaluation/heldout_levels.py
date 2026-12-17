@@ -41,13 +41,13 @@ import numpy as np
 import torch
 from arcengine import GameAction, GameState
 
-from master_thesis.environments.arc_collection import reset_at_level
-from master_thesis.environments.arc_levelgen import make_game
+from master_thesis.environments.arc_games.arc_collection import reset_at_level
+from master_thesis.environments.arc_games.levelgen import make_game
 from master_thesis.evaluation import lewm_analysis as la
 from master_thesis.paths import arc_environments_dir
 from master_thesis.training.lewm import ArcGridToPixels
 
-HELD_OUT_LEVELS = list(range(57, 1008, 50))  # the 20 levels no model trained on: 57, 107, ..., 1007 (every 50th generated level, syn1000_unseen)
+HELD_OUT_LEVELS = list(range(57, 1008, 50))  # the 20 levels no model trained on: 57, 107, ..., 1007 (every 50th generated level, syn1000_validation)
 FACTS = ("level", "player_x", "player_y", "key_shape", "key_color", "key_rotation", "refills_left", "lives", "goal_x", "goal_y")  # engine facts that must all equal the solution's for a waypoint to count as reached (the step bar is not one of them)
 KINDS = ("rotator", "colour changer", "refill")  # the event moves the event check looks at
 PLACE_KINDS = ("player", "event", "clock", "static")  # event check part 0: the four kinds of grid places the error is split into

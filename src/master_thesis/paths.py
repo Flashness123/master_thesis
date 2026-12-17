@@ -4,7 +4,7 @@ Storage layout below $STABLEWM_HOME (the only place that knows it).
 $STABLEWM_HOME/
 ├── arc_environments/                   ARC game files (managed by arc_agi)
 ├── recordings/<game>/<collection>/     raw JSONL episodes + collection.json
-├── synthetic_data/<game>/<collection>/ the same for the synthetic levels (arc_levelgen): solutions + Goose branches
+├── synthetic_data/<game>/<collection>/ the same for the synthetic levels (arc_games.levelgen): solutions + Goose branches
 ├── datasets/<game>/<dataset>.lance     converted Lance datasets (+ <dataset>.json provenance)
 ├── datasets/<game>/d_jepa_<name>/      labelled plans for D-JEPA's ranker (environments/d_jepa_collection.py)
 ├── evaluation/<game>/                  evaluation outputs, file names start with the dataset/model name
@@ -50,7 +50,7 @@ def recordings_dir(game_id: str) -> Path:
 
 
 def synthetic_dir(game_id: str) -> Path:
-  """Folder holding the recording collections of a game's synthetic levels (made by arc_levelgen)."""
+  """Folder holding the recording collections of a game's synthetic levels (made by arc_games.levelgen)."""
   return stablewm_home() / "synthetic_data" / game_folder(game_id)  # e.g. synthetic_data/ls20
 
 

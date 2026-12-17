@@ -1,0 +1,8 @@
+type: arc
+game: tu93  # game folder under $STABLEWM_HOME/datasets/
+dataset: syn1000_train  # dataset name without .lance: the synthetic training levels (arc_games.levelgen --game tu93, arc_games.synthetic_collection --split train); every 50th level is in syn1000_validation, the real levels only in human_l1-9 (test time and evaluation)
+name: ${oc.env:STABLEWM_HOME}/datasets/${data.game}/${data.dataset}.lance  # full Lance path, built from game + dataset
+frameskip: 1  # One ARC action already represents one meaningful environment transition.
+keys_to_load:
+  - grid
+  - action

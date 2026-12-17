@@ -9,7 +9,7 @@ from arc_agi.local_wrapper import LocalEnvironmentWrapper
 from arcengine import GameAction, GameState
 from gymnasium import spaces
 
-from master_thesis.environments.arc_collection import reset_at_level
+from master_thesis.environments.arc_games.arc_collection import reset_at_level
 from master_thesis.paths import arc_environments_dir
 
 

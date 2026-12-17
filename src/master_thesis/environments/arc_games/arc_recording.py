@@ -1,19 +1,22 @@
-from __future__ import annotations
-import numpy as np
-import argparse
-import json
-from collections.abc import Iterable
-from dataclasses import dataclass
-from datetime import datetime
-from itertools import chain
-from pathlib import Path
-from typing import Any
-import lancedb
-import pyarrow as pa
-
-from master_thesis.paths import dataset_path, stablewm_home
-
 """
+ ┌───────────────┐   ┌────────────────────┐   ┌──────────────────────┐   ┌───────────────┐   ┌──────────┐
+ │ 1 LEVELS      │──►│ 2 GAME VERSION     │──►│ 3 RUNS               │──►│ 4 DATASET     │──►│ 5 TRAIN  │
+ │ draw, solve,  │   │ real + synthetic   │   │ solution + walk runs │   │ JSONL → Lance │   │ lewm.py  │
+ │ keep          │   │ levels, certified  │   │ per level (JSONL)    │   │ arc_recording │   │          │
+ └───────────────┘   └────────────────────┘   └──────────────────────┘   └───────────────┘   └──────────┘
+                                                                         ^^^^^^^^^^^^^^^^^
+arc_recording.py -- step 4, for every game and every kind of run: JSONL recordings -> one Lance dataset.
+
+Every kind of run ends here: the synthetic levels' runs (synthetic_collection), the human runs on the real levels
+(ARC Prize human baseline recordings, downloaded as JSONL into $STABLEWM_HOME/recordings/<game>/), and the runs of
+arc_collection (random, Goose or PPO play, also branched off the human runs). Reads one .jsonl file or a collection
+folder, pairs each line with the next into a transition (state, action, next state; the last animation frame only),
+and writes datasets/<game>/<name>.lance (one row per state, the training format), <name>.json (which recordings, when)
+and <name>.episodes.jsonl (per episode its recording and the actions that lead from the level start to its first state).
+
+  python -m master_thesis.environments.arc_games.arc_recording $STABLEWM_HOME/recordings/ls20/human_l1-7_arcprize --dataset human_l1-7
+  python -m master_thesis.environments.arc_games.arc_recording $STABLEWM_HOME/synthetic_data/ls20/<collection> --dataset syn1000_train
+
 ┌──────────┬────────────────────────────────────────────┬───────────────────────────────────────────────────────────────────────────────────────────┐
 │          │          JSONL (after collection)          │                              Lance (after arc_recording.py)                               │
 ├──────────┼────────────────────────────────────────────┼───────────────────────────────────────────────────────────────────────────────────────────┤
@@ -43,6 +46,22 @@ game_id              'ls20-9607627b'
 start_level          [1.0]
 episode_success      [0.0]
 """
+
+from __future__ import annotations
+import numpy as np
+import argparse
+import json
+from collections.abc import Iterable
+from dataclasses import dataclass
+from datetime import datetime
+from itertools import chain
+from pathlib import Path
+from typing import Any
+import lancedb
+import pyarrow as pa
+
+from master_thesis.paths import dataset_path, stablewm_home
+
 
 GRID_SIZE = 64
 COLOR_COUNT = 16

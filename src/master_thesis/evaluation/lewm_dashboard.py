@@ -33,7 +33,7 @@ GROUPS = {"encoder": "Does the representation keep the information needed to tel
 
 SPLITS = {"seen_train": "Episodes the model was trained on.",
           "seen_val": "Other episodes of the same levels, which the model never saw during training (the training's own validation episodes).",
-          "unseen": "Levels that were not in the training data at all (syn1000_unseen: every 50th synthetic level and real level 3). Split per level in two "
+          "validation": "Levels that were not in the training data at all (syn1000_validation: every 50th synthetic level and real level 3). Split per level in two "
                     "halves: probes are fine-tuned on the 'adapt' half and tested on the 'eval' half."}
 
 # Per metric (experiment/metric; "*" stands for a state_probes fact): a title, what it measures and how (condensed from the
@@ -55,8 +55,8 @@ INFO = {
     "title": "Probe: balanced accuracy",
     "text": "Which facts about the game can be read from the latent? A small MLP (192 → 256 → classes) gets the frozen, standardized latent of a state "
             "and predicts one fact, e.g. lives, the key's shape, or whether a move would work. Trained on seen_train. Balanced accuracy: every "
-            "class counts equally, however common it is. probe: on the seen splits. zero_shot: the same probe on the unseen eval half. adapted: "
-            "a copy fine-tuned on the unseen adapt half. global_baseline: always the most common answer. level_baseline: the most common answer "
+            "class counts equally, however common it is. probe: on the seen splits. zero_shot: the same probe on the validation eval half. adapted: "
+            "a copy fine-tuned on the validation adapt half. global_baseline: always the most common answer. level_baseline: the most common answer "
             "of the state's level; if the probe is not better, the latent only tells the level, not the fact.",
     "latex": r"\tilde z=\frac{z-\mu_{\text{train}}}{\sigma_{\text{train}}},\quad \hat y=\arg\max_c\, g_\phi(\tilde z)_c,\quad"
              r"\text{BA}=\frac{1}{C}\sum_{c=1}^{C}\frac{|\{s:\ y_s=c,\ \hat y_s=c\}|}{|\{s:\ y_s=c\}|}"},
@@ -75,8 +75,8 @@ INFO = {
     "text": "Can the move be read from how the latent changes? This is what Delta-JEPA trains its action decoder for, measured the same way for "
             "every model. From every picked state all 4 moves were played in the real game; only moves that changed the game count (a blocked "
             "move looks the same in every direction). A small MLP gets the standardized latent change and names the move; 0.25 = chance. probe: "
-            "trained on seen_train, tested on the seen splits. zero_shot: the same probe on the unseen eval half. adapted: a copy fine-tuned on "
-            "the unseen adapt half. If zero_shot is low, a high adapted means the move is in the latent change but stored differently in new "
+            "trained on seen_train, tested on the seen splits. zero_shot: the same probe on the validation eval half. adapted: a copy fine-tuned on "
+            "the validation adapt half. If zero_shot is low, a high adapted means the move is in the latent change but stored differently in new "
             "levels; a low adapted means it is missing.",
     "latex": r"\Delta z=z(s,a)-z(s),\quad \hat a=\arg\max_{a'} g_\phi\Big(\frac{\Delta z-\mu}{\sigma}\Big)_{a'},\quad"
              r"\text{BA}=\frac{1}{4}\sum_{a=1}^{4}\frac{|\{\hat a=a,\ a^{*}=a\}|}{|\{a^{*}=a\}|}"},
@@ -214,9 +214,9 @@ INFO = {
   "split_gaps/*": {
     "title": "Split gaps",
     "text": "What changes between known and new data? For a metric m: seen_val − seen_train (does the model do worse on episodes it was not trained "
-            "on? memorization) and unseen − seen_val (how well it transfers to new levels). For errors a positive gap is worse, for accuracies "
+            "on? memorization) and validation − seen_val (how well it transfers to new levels). For errors a positive gap is worse, for accuracies "
             "a negative one. Only over all levels.",
-    "latex": r"\Delta_{\text{val}-\text{train}}=m_{\text{seen\_val}}-m_{\text{seen\_train}},\qquad \Delta_{\text{unseen}-\text{val}}=m_{\text{unseen}}-m_{\text{seen\_val}}"},
+    "latex": r"\Delta_{\text{val}-\text{train}}=m_{\text{seen\_val}}-m_{\text{seen\_train}},\qquad \Delta_{\text{validation}-\text{val}}=m_{\text{validation}}-m_{\text{seen\_val}}"},
 }
 
 
