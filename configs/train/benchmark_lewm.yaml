@@ -1,0 +1,20 @@
+# @package _global_
+# The LeWM benchmarks (PushT, TwoRoom, Reacher, Cube): the same model, losses and training as ARC (train/arc_lewm.yaml, switched on with the
+# same extensions.* overrides); only the data and the ARC-only parts differ. Started through the benchmark's folder, which picks its data:
+#   python -m master_thesis.environments.pusht.train extensions.rollout_loss=true ... trainer.max_steps=30000 trainer.max_epochs=-1
+
+defaults:
+  - arc_lewm
+  - override /data: pusht  # each benchmark's train.py sets its own (data=tworoom, ...)
+  - _self_
+
+run_name: ${data.game}  # lewm.py saves to models/lewm/<run_name>_<MMDD-HHMM>
+planning: null  # the planning evaluation during training plays ARC games; the benchmarks are evaluated after training (environments/evaluate.py)
+sampling: null  # ARC's level/success sampler; benchmark windows are drawn uniformly, as in LeWM
+
+loader:
+  batch_size: 128  # LeWM
+
+loss:
+  action:
+    weight: 10.0  # Delta-JEPA's lambda for its squared error on continuous actions (its main results; its PushT sweep peaked at 50). ARC's 0.5 is for a cross-entropy

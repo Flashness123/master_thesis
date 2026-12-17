@@ -1,0 +1,14 @@
+type: image  # camera frames in the 'pixels' column (ARC: arc, colour grids in 'grid')
+action_type: continuous  # real-valued actions (the agent's 2-D move), z-scored with the dataset's mean and std (LeWM);
+                         # Delta-JEPA reconstructs them (squared error); planners search them with CEM
+game: tworoom  # folder under $STABLEWM_HOME/datasets/
+dataset: tworoom  # LeWM's TwoRoom data (Hugging Face quentinll/lewm-tworooms: 0.92M frames, 10,000 episodes of 61-94 steps), unpacked by: python -m master_thesis.environments.prepare tworoom
+name: ${oc.env:STABLEWM_HOME}/datasets/${data.game}/${data.dataset}.h5  # full HDF5 path, built from game + dataset
+frameskip: 5  # as LeWM: one world-model step = 5 environment steps; its action = the 5 actions up to the next frame
+keys_to_load:
+  - pixels
+  - action
+changes:  # FrameChanges in training/lewm.py: which places a move changes (grid change targets) and whether it is visible (Delta-JEPA's only_visible)
+  tolerance: 8  # a pixel changed if one of its colour channels differs by more than this (of 255); the rendering is exact, but the agent (a red dot) has a wide
+               # faint glow whose edge changes by 1-8 in ~2.5x as many pixels as the dot itself (13 instead of 5 places per move at tolerance 0)
+  min_changed: 0  # a move is visible if any pixel changed (no clock); on swm-recorded TwoRoom every 5-step move changed >= 352 of the 224 x 224 pixels

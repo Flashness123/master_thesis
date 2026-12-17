@@ -1,0 +1,13 @@
+type: image  # camera frames in the 'pixels' column (ARC: arc, colour grids in 'grid')
+action_type: continuous  # real-valued actions (PushT: where the agent should move, 2 numbers), z-scored with the dataset's mean and std (LeWM);
+                         # Delta-JEPA reconstructs them (squared error); planners search them with CEM
+game: pusht  # folder under $STABLEWM_HOME/datasets/
+dataset: pusht_expert_train  # LeWM's PushT data (Hugging Face quentinll/lewm-pusht), unpacked by: python -m master_thesis.environments.prepare pusht
+name: ${oc.env:STABLEWM_HOME}/datasets/${data.game}/${data.dataset}.h5  # full HDF5 path, built from game + dataset
+frameskip: 5  # as LeWM: one world-model step = 5 environment steps; its action = the 5 actions up to the next frame (5 x 2 = 10 numbers)
+keys_to_load:
+  - pixels
+  - action
+changes:  # FrameChanges in training/lewm.py: which places a move changes (grid change targets) and whether it is visible (Delta-JEPA's only_visible)
+  tolerance: 8  # a pixel changed if one of its colour channels differs by more than this (of 255); the rendering is exact, only the edges of moving objects blend
+  min_changed: 0  # a move is visible if any pixel changed (PushT has no clock). On swm-recorded PushT every 5-step move changed >= 84 of the 224 x 224 pixels

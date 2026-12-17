@@ -33,7 +33,7 @@ action_decoder:  # Delta-JEPA (arXiv:2606.31232): recovers the executed action f
   _target_: master_thesis.models.lewm.MLP
   input_dim: ${embed_dim}
   hidden_dim: 512
-  output_dim: 7  # ACTION1..ACTION7 (the 7-way one-hot part of the 9-D action vector)
+  output_dim: ???  # filled by build_dataset: ARC 7 (ACTION1..ACTION7, the 7-way one-hot part of the 9-D action vector), continuous: all actions up to the next frame
 
 projector:
   _target_: master_thesis.models.lewm.MLP

@@ -17,7 +17,7 @@ class JEPA(nn.Module):
     predictor      -- ARPredictor; causal transformer, predicts the next state latent given history+actions.
     projector      -- MLP 192->2048->192 (BatchNorm); post-processes the CLS token into the state latent.
     pred_proj      -- MLP 192->2048->192; post-processes the predictor's output.
-    action_decoder -- optional (Delta-JEPA): MLP 192->512->7, the action behind a latent difference.
+    action_decoder -- optional (Delta-JEPA): MLP 192->512->7 (ARC) or ->A (continuous actions), the action behind a latent difference.
     grid_predictor -- optional (patch world model): GridPredictor, the 8 x 8 grid of the encoder's patch tokens one move ahead; the
                       planner imagines and compares grids with it (encode_grid, rollout_grid).
 
@@ -80,11 +80,11 @@ class JEPA(nn.Module):
 
     GETS:    emb      -- latents of the states the actions were taken in  [B, T, 192]  (z_t).
              next_emb -- latents of the states they led to                [B, T, 192]  (z_t+1).
-    DOES:    form the displacement z_t+1 - z_t and classify the action from THAT ALONE. The decoder never
+    DOES:    form the displacement z_t+1 - z_t and name (ARC) or reconstruct (continuous) the action from THAT ALONE. The decoder never
              sees z_t itself, so the action cannot be read off state-specific cues: the only way to solve the
              task is for different actions to move the latent in distinguishable directions (the paper's point,
              and its ablation shows this beats decoding from the two endpoints).
-    RETURNS: action logits [B, T, num_actions] (for ARC: 7 = ACTION1..ACTION7).
+    RETURNS: [B, T, output_dim]: ARC action logits (7 = ACTION1..ACTION7); continuous: the z-scored actions up to the next frame (frameskip * action_dim).
     """
     delta = next_emb - emb  # the encoder gets this gradient: it is what shapes the transition geometry
     logits = self.action_decoder(rearrange(delta, "b t d -> (b t) d"))  # the decoder is an MLP over the feature dim, so flatten (B,T) as in predict()

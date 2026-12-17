@@ -1,4 +1,5 @@
-type: arc
+type: arc  # colour grids in the 'grid' column (benchmarks: image, camera frames in 'pixels')
+action_type: categorical  # ARC's [id, x, y] actions -> 7-way one-hot + x + y (ArcActionEncoding); Delta-JEPA names the action (cross-entropy); planners try every move
 game: wa30  # game folder under $STABLEWM_HOME/datasets/
 dataset: syn1000_train  # dataset name without .lance: the synthetic training levels (arc_games.levelgen --game wa30, arc_games.synthetic_collection --split train); every 50th level is in syn1000_validation, the real levels only in human_l1-9 (test time and evaluation)
 name: ${oc.env:STABLEWM_HOME}/datasets/${data.game}/${data.dataset}.lance  # full Lance path, built from game + dataset
@@ -6,3 +7,7 @@ frameskip: 1  # One ARC action already represents one meaningful environment tra
 keys_to_load:
   - grid
   - action
+changes:  # FrameChanges in training/lewm.py: which places a move changes (grid change targets) and whether it is visible (Delta-JEPA's only_visible)
+  tolerance: 0  # ARC grids are exact: a cell changed if its colour differs
+  min_changed: 10  # a move is visible if more than this many cells changed: in ls20 a blocked move changes only the step counter (35% of moves;
+                   # left and right then give the SAME next grid, so no decoder can tell them apart: accuracy ceiling 0.76 if kept)

@@ -210,43 +210,111 @@ class ArcActionEncoding:  # ARC: [id, x, y] → 9-D vector (7-way one-hot + norm
 
     return torch.cat([one_hot, x_normalized.unsqueeze(-1), y_normalized.unsqueeze(-1), ], dim=-1, )  # --- assemble the 9-D vector: [7 one-hot | x/63 | y/63] ---
 
-def build_dataset(cfg: DictConfig):  # opens the Lance data as fixed-length windows and attaches the transforms
+class ZScoreNormalizer:  # benchmarks: continuous actions → z-scores (LeWM's utils.ZScoreNormalizer, a class so DataLoader workers can pickle it)
   """
-  Open one Lance dataset as overlapping fixed-length windows and wire the transforms onto it.
+  GETS:    actions [S, action_dim], the raw actions of a window's S = T * frameskip environment steps (before they are grouped per frame).
+  DOES:    (action - mean) / std per number, with the mean and std of the whole dataset (as LeWM). An episode's last action is NaN
+           in LeWM's data (there is no step after it) and stays NaN; lewm_forward sets it to 0 and leaves it out of the action loss.
+  RETURNS: [S, action_dim] float32.
+  """
 
-  GETS:    cfg -- the resolved Hydra config. Uses cfg.data.* (which Lance table, frameskip,
-           which columns), the window length (from extensions.rollout_loss and cfg.wm), cfg.img_size.
-  DOES:    load_dataset gives a windowed view of the table; then attach ArcGridToPixels and
-           ArcActionEncoding as the per-sample transform; then record the action dim back into cfg.
-  RETURNS: a stable-worldmodel dataset whose __getitem__ yields one window as
-           {"grid":[T,4096], "action":[T,3], ...} BEFORE transforms, and
-           {"pixels":[T,3,224,224], "action":[T,9], "grid":[T,4096]} AFTER them.
-           (T = 4 for LeWM's one-step loss, 8 with the rollout loss.) SIDE EFFECT: sets cfg.model.action_encoder.input_dim.
+  def __init__(self, mean, std):
+    self.mean = mean
+    self.std = std
+
+  def __call__(self, x):
+    return ((x - self.mean) / self.std).float()
+
+class FrameChanges:  # both: raw frames → what every move of the window changes (targets of the grid change loss and Delta-JEPA's visible moves)
   """
-  if cfg.data.type != "arc":  # the training pipeline supports ARC data only
-    raise ValueError(f"Unsupported data type: {cfg.data.type!r}; expected 'arc'")
+  Read off the frames, before they become the ViT's input, what each move of a window changes.
+
+  GETS:    sample -- one window; its frames under source: ARC "grid" [T, 4096] colour indices, images "pixels" [T, 3, H, W] uint8.
+  DOES:    per move t -> t+1 (frame t to the next frame of the window, frameskip environment steps later) marks every cell/pixel that
+           differs, a pixel by more than tolerance in one of its colour channels (ARC grids are exact: tolerance 0). A place of the grid
+           predictor's 8 x 8 grid changes if any of its cells/pixels does (ARC: 8 x 8 cells, a 224 image: 28 x 28 pixels). A move is
+           visible if more than min_changed cells/pixels changed (in ls20 a blocked move changes only the step counter, <= 10 cells).
+  RETURNS: the sample with "visible_change" [T] bool and "place_changes" [T, 64] float added; row t is the move after frame t, the
+           window's last frame has no move after it in the window (False / zeros, never used).
+  """
+
+  def __init__(self, source: str, tolerance: int, min_changed: int):
+    self.source = source  # "grid" (ARC) or "pixels" (images)
+    self.tolerance = tolerance
+    self.min_changed = min_changed
+
+  def __call__(self, sample: dict) -> dict:
+    frames = sample[self.source]
+    if self.source == "grid":
+      changed = frames[1:].reshape(-1, 64, 64) != frames[:-1].reshape(-1, 64, 64)  # [T-1, 64, 64] the cells each move changes
+    else:
+      changed = (frames[1:].int() - frames[:-1].int()).abs().amax(dim=1) > self.tolerance  # [T-1, H, W] the pixels each move changes (in any colour channel)
+    visible = changed.flatten(1).sum(dim=1) > self.min_changed  # [T-1]
+    places = F.adaptive_max_pool2d(changed[:, None].float(), 8).flatten(1)  # [T-1, 64] whether any cell/pixel of the place changed, places row by row
+    sample["visible_change"] = torch.cat([visible, visible.new_zeros(1)])
+    sample["place_changes"] = torch.cat([places, places.new_zeros(1, 64)])
+    return sample
+
+def build_dataset(cfg: DictConfig):  # opens the data as fixed-length windows and attaches the transforms
+  """
+  Open one dataset (ARC Lance table or a benchmark's HDF5 file) as overlapping fixed-length windows and wire the transforms onto it.
+
+  GETS:    cfg -- the resolved Hydra config. Uses cfg.data.* (which table, frameskip, which columns, type: arc | image, action_type:
+           categorical | continuous, changes: thresholds of FrameChanges), the window length (from extensions.rollout_loss and cfg.wm), cfg.img_size.
+  DOES:    load_dataset gives a windowed view of the table; then attach the per-sample transforms:
+             FrameChanges          -- what each move changes, from the raw frames (both types)
+             frames                -- ARC: ArcGridToPixels; images: LeWM's preprocessing (ImageNet-normalised, resized to img_size)
+             actions               -- categorical: ArcActionEncoding; continuous: ZScoreNormalizer with the dataset's mean and std (LeWM)
+           then record the action sizes back into cfg.
+  RETURNS: a stable-worldmodel dataset whose __getitem__ yields one window, AFTER the transforms:
+             ARC:    {"pixels":[T,3,224,224], "action":[T,9], "grid":[T,4096], "visible_change":[T], "place_changes":[T,64]}
+             images: {"pixels":[T,3,224,224], "action":[T,frameskip*action_dim], "visible_change":[T], "place_changes":[T,64]}
+           (T = 4 for LeWM's one-step loss, 8 with the rollout loss.) SIDE EFFECT: sets cfg.model.action_encoder.input_dim and
+           cfg.model.action_decoder.output_dim; continuous: also cfg.data.action_mean / action_std (saved with the run, the planner
+           normalises its actions with them).
+  """
+  if cfg.data.type not in ("arc", "image"):
+    raise ValueError(f"Unsupported data type: {cfg.data.type!r}; expected 'arc' (colour grids) or 'image' (camera frames)")
+  if (cfg.data.type, cfg.data.action_type) not in (("arc", "categorical"), ("image", "continuous")):  # the two kinds of data we have; another needs its own action encoding
+    raise ValueError(f"Unsupported data: type {cfg.data.type!r} with action_type {cfg.data.action_type!r}")
 
   # Frames per sample. LeWM's one-step loss: history_size + 1 = 4 (3 context frames + 1 more target).
   # Rollout loss (Semigroup-JEPA): loss.rollout.context + num_preds = 8 (up to 3 real frames + K imagined steps); with both on, the one-step loss uses the first 4.
   window = cfg.loss.rollout.context + cfg.wm.num_preds if cfg.extensions.rollout_loss else cfg.wm.history_size + 1
   dataset_name = cfg.data.name
-  dataset = swm.data.load_dataset(dataset_name, transform=None,  # The windowing call (stable-worldmodel, not our code). num_steps=4 means every sample is 4 consecutive states of ONE episode; consecutive windows overlap (slide by 1). This is why a 41-state episode yields 38 windows. frameskip=1 -> no frames skipped (one ARC step = one transition).
+  dataset = swm.data.load_dataset(dataset_name, transform=None,  # The windowing call (stable-worldmodel, not our code). num_steps=4 means every sample is 4 frames of ONE episode, frameskip environment steps apart; consecutive windows overlap (slide by 1 step). This is why a 41-state ARC episode yields 38 windows. ARC: frameskip=1 (one ARC step = one transition); benchmarks: 5 as LeWM, the frame's action is then the frameskip actions up to the next frame.
                                   frameskip=cfg.data.frameskip,
                                   num_steps=window,
                                   keys_to_load=list(cfg.data.keys_to_load), )
 
-  grid_transform = (dt.transforms.WrapTorchTransform(ArcGridToPixels(cfg.img_size), source="grid", target="pixels", ))  # [4096]->[3,224,224]
-  action_transform = (dt.transforms.WrapTorchTransform(ArcActionEncoding(), source="action", target="action", ))  # [3]->[9]
-  dataset.transform = (dt.transforms.Compose(grid_transform, action_transform, ))  # run them in order for every item
-  action_input_dim = 9  # 7 action one-hot + x + y
+  arc = cfg.data.type == "arc"
+  changes = FrameChanges(source="grid" if arc else "pixels", tolerance=cfg.data.changes.tolerance, min_changed=cfg.data.changes.min_changed)  # first: it reads the raw frames
+  if arc:
+    frame_transform = dt.transforms.WrapTorchTransform(ArcGridToPixels(cfg.img_size), source="grid", target="pixels", )  # [4096]->[3,224,224]
+  else:  # LeWM's get_img_preprocessor: uint8 -> float in [0, 1], ImageNet-normalised, resized to img_size
+    frame_transform = dt.transforms.Compose(dt.transforms.ToImage(**dt.dataset_stats.ImageNet, source="pixels", target="pixels"), dt.transforms.Resize(cfg.img_size, source="pixels", target="pixels"))
+  if cfg.data.action_type == "categorical":
+    action_transform = dt.transforms.WrapTorchTransform(ArcActionEncoding(), source="action", target="action", )  # [3]->[9]
+    action_input_dim, action_output_dim = 9, 7  # in: 7 action one-hot + x + y; Delta-JEPA names one of ACTION1..ACTION7
+  else:  # LeWM's get_column_normalizer: the mean and std of every number over the whole dataset, without the NaN actions at the episode ends
+    actions = torch.as_tensor(dataset.get_col_data("action")).float()
+    actions = actions[~actions.isnan().any(dim=1)]
+    mean, std = actions.mean(dim=0, keepdim=True), actions.std(dim=0, keepdim=True)
+    action_transform = dt.transforms.WrapTorchTransform(ZScoreNormalizer(mean, std), source="action", target="action")
+    action_input_dim = action_output_dim = cfg.data.frameskip * dataset.get_dim("action")  # all actions up to the next frame side by side (LeWM); Delta-JEPA reconstructs all of them
+    with open_dict(cfg):
+      cfg.data.action_mean, cfg.data.action_std = mean[0].tolist(), std[0].tolist()
+  dataset.transform = dt.transforms.Compose(changes, frame_transform, action_transform)  # run them in order for every item
 
   with open_dict(cfg):
-    cfg.model.action_encoder.input_dim = (action_input_dim)
+    cfg.model.action_encoder.input_dim = action_input_dim
+    if "action_decoder" in cfg.model:  # the saved config of a run without Delta-JEPA has none (environments/evaluate.py rebuilds its split)
+      cfg.model.action_decoder.output_dim = action_output_dim
 
   print(f"Dataset: {dataset_name}")
-  print(f"Samples: {len(dataset)}")  # number of 4-state windows across ALL episodes
+  print(f"Samples: {len(dataset)}")  # number of windows across ALL episodes
   print(f"Action encoder input: {action_input_dim}")
-  return dataset  # {"pixels":[T,3,224,224], "action":[T,9], "grid":[T,4096]}
+  return dataset
 
 def build_dataloaders(dataset, cfg: DictConfig):
   """
@@ -437,11 +505,12 @@ def lewm_forward(self, batch, stage, cfg, ):
 
   GETS:    self  -- the stable-pretraining Module wrapper. Holds self.model (the JEPA),
                     self.sigreg (the SIGReg regularizer), and self.training (train vs eval flag).
-           batch -- one DataLoader batch, already transformed:
-                    {"pixels":[B,T,3,224,224], "action":[B,T,9], "grid":[B,T,4096]}; T = 4 for LeWM,
-                    loss.rollout.context + wm.num_preds with the rollout loss. Action a_t is the action taken IN state s_t.
+           batch -- one DataLoader batch, already transformed (build_dataset):
+                    {"pixels":[B,T,3,224,224], "action":[B,T,A], "visible_change":[B,T], "place_changes":[B,T,64]}; ARC also "grid".
+                    A = 9 for ARC (categorical), frameskip * action_dim for the benchmarks (continuous, z-scored; NaN at an episode's end).
+                    T = 4 for LeWM, loss.rollout.context + wm.num_preds with the rollout loss. Action a_t is the action taken IN state s_t.
            stage -- "fit"/"validate" (unused here, branch on self.training instead).
-           cfg   -- resolved config; uses extensions.*, wm.history_size, loss.*.
+           cfg   -- resolved config; uses extensions.*, wm.history_size, loss.*, data.action_type.
   DOES:    JEPA.encode -> per-frame latents + action latents, then the loss terms:
              prediction -- LeWM's one-step teacher-forced MSE (extensions.one_step_loss) and/or Semigroup-JEPA's rollout loss (extensions.rollout_loss)
              SIGReg     -- on the latents, or TC-SIGReg on their window-centred version (extensions.tc_sigreg)
@@ -453,6 +522,8 @@ def lewm_forward(self, batch, stage, cfg, ):
   """
   extensions = cfg.extensions
   history_size = cfg.wm.history_size
+  missing_action = batch["action"].isnan().any(dim=-1)  # [B, T]: LeWM's data has no action after an episode's last frame (NaN); ARC has none missing
+  batch["action"] = torch.nan_to_num(batch["action"], 0.0)  # as LeWM: 0 = the mean action; the losses never use the action after a window's last frame
 
   # ViT treats all frames as independent images - the encoder never sees context, the predictor does
   if extensions.patch_joint:  # as JEPA.encode, but the same pass also returns the patch tokens of the grid predictor's layer (the grid, below)
@@ -522,7 +593,7 @@ def lewm_forward(self, batch, stage, cfg, ):
 
     if extensions.grid_change:
       # The grid change loss. For every move of the window (frames t -> t+1, all T - 1 of them) the grid predictor also says, per place, whether the
-      # place changes; the targets come from the frames (any of its 8 x 8 cells differs). It reads the REAL grid of frame t WITH its gradient, so this
+      # place changes; the targets come from the frames (any of its cells/pixels differs: FrameChanges). It reads the REAL grid of frame t WITH its gradient, so this
       # loss trains the encoder (layers 1-6) as well: the layer-6 tokens have to carry what lets the grid predictor tell which places a move changes,
       # the player and the walls next to it, refills, changers, the goal, details the CLS can't hold. Not E1-E4: their targets were the encoder's own
       # tokens, which it could make easy by dropping detail; these come from the frames, so a flatter grid only does worse.
@@ -531,11 +602,9 @@ def lewm_forward(self, batch, stage, cfg, ):
       # predictor answers at every frame from it and the earlier frames of its chunk (a frame only looks back). So each chunk judges its moves from
       # 1, 2, ..., num_frames real frames, for the same work as judging every move from its own frame alone. Moves stay detached as for the grid loss.
       live_grids = grid_predictor.stack(patch_tokens).unflatten(0, embeddings.shape[:2])  # the grids of all frames, NOT cut off from the encoder  [B, T, 64, 768]
-      cells = batch["grid"].unflatten(-1, (8, 8, 8, 8))  # [B, T, 8, 8, 8, 8]: place row, cell row in the place, place column, cell column (the 64 x 64 frame row by row)
-      move_changes = (cells[:, 1:] != cells[:, :-1]).any(dim=5).any(dim=3).flatten(-2).float()  # per move t -> t+1 and place whether any of its cells differs  [B, T-1, 64]
       chunks = [slice(start, min(start + grid_predictor.num_frames, frames - 1)) for start in range(0, frames - 1, grid_predictor.num_frames)]  # frames 0..T-2 (each has a move after it) in chunks: 0-2, 3-5, 6
       grid_change_logits = torch.cat([grid_predictor(live_grids[:, chunk], action_embeddings[:, chunk].detach(), with_change=True, every_frame=True)[1] for chunk in chunks], dim=1).flatten(0, 1)  # per move, in order  [B * (T-1), 64]
-      grid_change_targets = move_changes.flatten(0, 1)  # per place whether it changes in the move  [B * (T-1), 64]
+      grid_change_targets = batch["place_changes"][:, :-1].flatten(0, 1).float()  # per move t -> t+1 and place whether it changes, from the frames  [B * (T-1), 64]
       # Focal loss (Lin et al. 2017, arXiv:1708.02002): binary cross-entropy times alpha_t (1 - p_t)^gamma, so the many places it already gets right
       # (walls that never change, the step bar that always does) fade out and the rare, hard changes keep the loss. Summed and divided by the number
       # of places that change, as RetinaNet divides by its foreground anchors.
@@ -556,12 +625,18 @@ def lewm_forward(self, batch, stage, cfg, ):
   if extensions.delta_jepa:
     # Delta-JEPA (Zhang et al. 2026, arXiv:2606.31232): a decoder has to name the action from the latent difference alone,
     # which punishes actions that look alike in latent space - exactly the weakness we measured (tiny action_gap, now next_state/action_spread_*).
-    action_logits = self.model.decode_action(embeddings[:, :-1], embeddings[:, 1:])  # [B, T-1, 7]: one guess per real transition z_t -> z_t+1 in the window
-    one_hot = batch["action"][:, :-1, :7]  # the 7-way one-hot part of the 9-D action vector; a_t is the action taken IN state s_t, so it matches transition t
-    action_targets = one_hot.argmax(dim=-1).masked_fill(one_hot.sum(dim=-1) == 0, -1)  # class 0..6; an all-zero one-hot is the synthetic end-of-episode action -> -1 = ignored
-    changed_cells = (batch["grid"][:, 1:] != batch["grid"][:, :-1]).sum(dim=-1)  # [B, T-1]: how much of the screen each transition changed
-    action_targets = action_targets.masked_fill(changed_cells <= cfg.loss.action.min_changed_cells, -1)  # blocked moves look identical whichever direction was pressed, so asking for the action there only teaches noise
-    action_loss = F.cross_entropy(action_logits.flatten(0, 1), action_targets.flatten(), ignore_index=-1) if (action_targets >= 0).any() else action_logits.sum() * 0  # a batch without a single usable transition would give NaN
+    action_logits = self.model.decode_action(embeddings[:, :-1], embeddings[:, 1:])  # [B, T-1, 7 or A]: one guess per real transition z_t -> z_t+1 in the window
+    usable = ~missing_action[:, :-1]  # [B, T-1]: a_t is the action taken IN state s_t, so it matches transition t; a missing one (NaN) is not asked for
+    if cfg.loss.action.only_visible:  # blocked moves look identical whichever direction was pressed, so asking for the action there only teaches noise
+      usable = usable & batch["visible_change"][:, :-1]
+    if cfg.data.action_type == "categorical":  # ARC: name one of ACTION1..7, cross-entropy
+      one_hot = batch["action"][:, :-1, :7]  # the 7-way one-hot part of the 9-D action vector
+      usable = usable & (one_hot.sum(dim=-1) > 0)  # an all-zero one-hot is the synthetic end-of-episode action
+      action_targets = one_hot.argmax(dim=-1).masked_fill(~usable, -1)  # class 0..6; -1 = ignored
+      action_loss = F.cross_entropy(action_logits.flatten(0, 1), action_targets.flatten(), ignore_index=-1) if usable.any() else action_logits.sum() * 0  # a batch without a single usable transition would give NaN
+    else:  # benchmarks: reconstruct the z-scored actions up to the next frame, squared error (the paper's Eq. 5, averaged over the numbers)
+      action_errors = (action_logits.float() - batch["action"][:, :-1].float()).pow(2).mean(dim=-1)  # [B, T-1]
+      action_loss = action_errors[usable].mean() if usable.any() else action_logits.sum() * 0
     terms["action_loss"] = (cfg.loss.action.weight, action_loss)
 
   loss = sum(weight * value for weight, value in terms.values())
@@ -581,9 +656,8 @@ def lewm_forward(self, batch, stage, cfg, ):
       stay = (targets - embeddings[:, context - 1:context]).pow(2).mean(dim=(0, 2))  # baseline per step: "the state stays the last real frame"
       for real, errors in step_errors.items():  # rollout error after k steps relative to that baseline (0 = perfect, 1 = no better than standing still)
         metrics.update({f"rollout_k{k + 1}" + (f"_real{real}" if real > 1 else ""): errors[k] / stay[k] for k in range(num_preds)})  # rollout_k*: from 1 real frame, as the planner and all earlier runs
-    if extensions.delta_jepa:
-      valid = action_targets >= 0  # entries the action loss was computed on (everything but the end-of-episode action)
-      metrics["action_accuracy"] = (action_logits.argmax(dim=-1) == action_targets)[valid].float().mean()  # share of transitions whose action is recovered from the latent difference; 1/7 = chance
+    if extensions.delta_jepa and cfg.data.action_type == "categorical":  # continuous: the action loss itself is the error (val/action_loss)
+      metrics["action_accuracy"] = (action_logits.argmax(dim=-1) == action_targets)[usable].float().mean()  # share of the transitions the action loss used whose action is recovered from the latent difference; 1/7 = chance
     if extensions.patch_joint:  # per step the grid error relative to "nothing changes", over all places and the changing ones, and the collapse detectors
       for real, imagined in imagined_grids.items():  # patch_k*: from 1 real frame, as all earlier runs; patch_k*_real2/3: with real history, as rollout_k*_real2/3
         metrics.update({name + (f"_real{real}" if real > 1 else ""): value for name, value in grid_metrics(grids[:, context - 1], imagined, grid_targets).items()
