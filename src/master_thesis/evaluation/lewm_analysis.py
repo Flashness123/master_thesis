@@ -750,7 +750,8 @@ class CemPlanner:
 class ExhaustivePlanner:
   """
   Plan like CemPlanner, but try every action sequence instead of sampling some: with 4 moves and a horizon of 5 there
-  are only 4^5 = 1,024 sequences, fewer than CEM evaluates (samples x iterations). The model imagines all of them from
+  are only 4^5 = 1,024 sequences, fewer than CEM evaluates (samples x iterations). The moves are parameters.actions
+  (default ACTIONS, ls20's 4; wa30 has 5: 5^5 = 3,125 sequences). The model imagines all of them from
   the current frame and the real frames before it (history, frames, moves and played as in CemPlanner), the cheapest one
   under the same cost as CemPlanner (closest approach to the goal, or the last imagined state: cost_on) is played for
   replan_every moves, then it plans again.
@@ -814,15 +815,17 @@ class ExhaustivePlanner:
         self.goal_patches = model.encode_obs(self.goal)[0, 0]
     self.dummy_action = torch.zeros(1, 1, ACTION_DIM, device=parameters.device)  # JEPA.get_cost needs an action entry; the imagined plans replace it
     self.queue = []  # the actions of the current plan still to play
-    self.sequences = torch.tensor(list(itertools.product(range(len(ACTIONS)), repeat=parameters.horizon)), device=parameters.device)  # all plans: every combination of 5 moves out of the 4 (numbered 0-3 here), 4^5 = 1,024 rows: [0,0,0,0,0], [0,0,0,0,1], ..., [3,3,3,3,3]  [1024, 5]
-    self.candidates = torch.nn.functional.pad(torch.nn.functional.one_hot(self.sequences, len(ACTIONS)).float(), (0, ACTION_DIM - len(ACTIONS)))[None] # the same plans in the form the action encoder reads: each move as LeWM's 9 numbers (one-hot over the 7 action types, then a click's x and y, here 0)  [1, 1024, 5, 9]
+    self.actions = tuple(getattr(parameters, "actions", ACTIONS))  # the game's moves: ls20 and tu93 ACTION1-4, wa30 ACTION1-5; callers that don't say get ls20's
+    self.sequences = torch.tensor(list(itertools.product(range(len(self.actions)), repeat=parameters.horizon)), device=parameters.device)  # all plans: every combination of 5 moves out of the 4 (numbered 0-3 here, positions in self.actions), 4^5 = 1,024 rows: [0,0,0,0,0], [0,0,0,0,1], ..., [3,3,3,3,3]  [1024, 5]
+    self.moves_in = torch.nn.functional.one_hot(torch.as_tensor(self.actions, device=parameters.device) - 1, ACTION_DIM).float()  # each move as LeWM's 9 numbers (one-hot over the 7 action types, then a click's x and y, here 0): ACTIONk -> 1 at k - 1  [4, 9]
+    self.candidates = self.moves_in[self.sequences][None]  # the plans in the form the action encoder reads  [1, 1024, 5, 9]
 
   def pixels(self, grids):
     return self.to_pixels(torch.as_tensor(np.stack([np.asarray(grid).reshape(-1) for grid in grids]), device=self.device))[None]  # with a batch axis  [1, frames, 3, img, img]
 
   @torch.no_grad()
   def act(self, grid) -> int:
-    """Return the next action (1-4) for the current grid; make a new plan when the old one is used up."""
+    """Return the next action (one of self.actions) for the current grid; make a new plan when the old one is used up."""
     self.frames.append(np.asarray(grid).reshape(-1))
     if not self.queue:
       count = len(self.sequences)
@@ -855,28 +858,32 @@ class ExhaustivePlanner:
         between = torch.tensor([PAD_ACTION] * (n - real) + [(move, -1, -1) for move in self.moves[len(self.moves) - real + 1:]], device=self.device).view(1, n - 1, 3)  # the moves played between them as (id, x, y)  [1, n - 1, 3]
         steps = []  # after move k: the distance to the goal of every distinct beginning of k moves  [4^k]
         for _ in range(self.sequences.shape[1]):
-          window, between = window.repeat_interleave(len(ACTIONS), dim=0), between.repeat_interleave(len(ACTIONS), dim=0)  # every beginning continued with each move,
-          moves = torch.arange(1, len(ACTIONS) + 1, device=self.device).repeat(len(window) // len(ACTIONS))  # ACTION1-4, in the order of self.sequences
+          window, between = window.repeat_interleave(len(self.actions), dim=0), between.repeat_interleave(len(self.actions), dim=0)  # every beginning continued with each move,
+          moves = torch.as_tensor(self.actions, device=self.device).repeat(len(window) // len(self.actions))  # ACTION1-4, in the order of self.sequences
           clicks = torch.full_like(moves, -1)  # no click (x, y)
-          history = dict(hist_obs=window, hist_action_ids=between[..., 0], hist_action_xs=between[..., 1], hist_action_ys=between[..., 2])
-          with torch.autocast("cuda", dtype=torch.bfloat16, enabled=torch.device(self.device).type == "cuda"):  # as WARC's player: bf16 on the GPU, the logits in float32,
-            logits = self.model.forward_dynamics(window[:, -1], None, moves, clicks, clicks, **history).float()
-          if not torch.isfinite(logits).all():  # and once more in float32 if bf16 overflowed
-            logits = self.model.forward_dynamics(window[:, -1], None, moves, clicks, clicks, **history).float()
-          imagined = logits.argmax(dim=1)  # every cell's most likely colour: the imagined next frame  [4^k, 64, 64]
+          imagined = []  # the imagined next frames, 1,024 windows at a time (wa30's 3,125 at once could run out of memory)
+          for part in range(0, len(window), 1024):
+            parts = slice(part, part + 1024)
+            history = dict(hist_obs=window[parts], hist_action_ids=between[parts, :, 0], hist_action_xs=between[parts, :, 1], hist_action_ys=between[parts, :, 2])
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=torch.device(self.device).type == "cuda"):  # as WARC's player: bf16 on the GPU, the logits in float32,
+              logits = self.model.forward_dynamics(window[parts, -1], None, moves[parts], clicks[parts], clicks[parts], **history).float()
+            if not torch.isfinite(logits).all():  # and once more in float32 if bf16 overflowed
+              logits = self.model.forward_dynamics(window[parts, -1], None, moves[parts], clicks[parts], clicks[parts], **history).float()
+            imagined.append(logits.argmax(dim=1))  # every cell's most likely colour
+          imagined = torch.cat(imagined)  # the imagined next frame  [4^k, 64, 64]
           steps.append((imagined != self.goal_tiles).sum(dim=(-2, -1)).float())  # cells with another colour than the goal's
           window = torch.cat([window[:, 1:], imagined[:, None]], dim=1)  # the imagined frame becomes the newest of the window
           between = torch.cat([between[:, 1:], torch.stack([moves, clicks, clicks], dim=-1)[:, None]], dim=1)
         # plan i (row i of self.sequences) begins with beginning i // 4^(horizon - k) of k moves -> its distance after move 1, 2, ..., 5  [1024, 5]
         distance = torch.stack([step.repeat_interleave(len(self.sequences) // len(step)) for step in steps], dim=1)
       elif self.distance == "patches":  # DINO-WM: imagine DINOv2's patch tokens
-        model, moves = self.model, torch.eye(len(ACTIONS), ACTION_DIM, device=self.device)  # ACTION1-4 as LeWM's 9 numbers  [4, 9]
+        model, moves = self.model, self.moves_in  # ACTION1-4 as LeWM's 9 numbers  [4, 9]
         played = torch.cat([past[0, 0], moves[:1]])[None]  # the moves played in the real frames; the current frame's (a placeholder here) is each plan's first move below  [1, real, 9]
         window = model.encode(self.pixels(self.frames[-real:]), played)  # the real frames' tokens, each with its move appended  [1, real, 256, 394]
         steps = []  # after move k: the distance to the goal of every distinct beginning of k moves  [4^k]
         for _ in range(self.sequences.shape[1]):
-          window = window.repeat_interleave(len(ACTIONS), dim=0)  # every beginning continued with each move,
-          model.replace_actions_from_z(window[:, -1:], moves.repeat(len(window) // len(ACTIONS), 1)[:, None])  # in place: the newest frame gets the move, in the order of self.sequences
+          window = window.repeat_interleave(len(self.actions), dim=0)  # every beginning continued with each move,
+          model.replace_actions_from_z(window[:, -1:], moves.repeat(len(window) // len(self.actions), 1)[:, None])  # in place: the newest frame gets the move, in the order of self.sequences
           imagined = torch.cat([model.predict(part)[:, -1:] for part in window.split(128)])  # the frame after it (128 windows at a time: the attention over 3 x 256 tokens)  [4^k, 1, 256, 394]
           steps.append((imagined[:, 0, :, :-model.action_dim] - self.goal_patches).square().mean(dim=(-2, -1)))  # DINO-WM's objective: the mean squared difference of the tokens
           window = torch.cat([window, imagined], dim=1)[:, -model.num_hist:]  # the imagined frame becomes the newest of the window (its move is set in the next round)
@@ -890,7 +897,7 @@ class ExhaustivePlanner:
       # two sorts: first all plans by where they end, then that order by cost with a stable sort, which keeps the end order among equal costs
       by_end = torch.argsort(distance[:, -1], stable=True)
       best = by_end[torch.argsort(cost[by_end], stable=True)[0]]
-      self.queue = [int(action) + 1 for action in self.sequences[best, :self.replan_every]]  # play the winner's first 5 moves (replan_every), then plan again; moves 0-3 here are the game's ACTION1-4
+      self.queue = [self.actions[int(action)] for action in self.sequences[best, :self.replan_every]]  # play the winner's first 5 moves (replan_every), then plan again; moves 0-3 here are positions in self.actions
     self.moves.append(self.queue.pop(0))
     return self.moves[-1]
 
