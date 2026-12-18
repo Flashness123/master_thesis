@@ -292,7 +292,7 @@ def replay_episodes_of_level(task):
 
 def load_checkpoint(checkpoint: str, device: str):
   """
-  Rebuild a trained LeWM from a weights file, and read how it was trained, recreate its data splits.
+  Rebuild a trained LeWM (or WARC, training/warc.py: give the absolute path) from a weights file, and read how it was trained, recreate its data splits.
   From train_config.yaml we need the image size the encoder expects, how many past latents the predictor looks at,
   the training dataset, and everything that decided the train/val - we keep these information in memory and discard the later
   """
@@ -318,11 +318,15 @@ def load_checkpoint(checkpoint: str, device: str):
   model.to(device).eval()  # onto the GPU / CPU, and evaluation mode (no dropout, BatchNorm uses its saved statistics)
 
   config = OmegaConf.load(folder / "train_config.yaml")  # how the run was trained: from it, what the evaluations need to know about the model
-  history_size = int(config.wm.history_size)
-  rollout_loss = bool(OmegaConf.select(config, "extensions.rollout_loss", default=False))  # older runs have no extensions block: they used the one-step loss
+  if hasattr(model, "hist_n"):  # WARC: colour cells in, no image size; it sees hist_n frames; its windows are set in its config
+    history_size, img_size, window = model.hist_n, None, int(config.window)
+  else:
+    history_size, img_size = int(config.wm.history_size), int(config.img_size)
+    rollout_loss = bool(OmegaConf.select(config, "extensions.rollout_loss", default=False))  # older runs have no extensions block: they used the one-step loss
+    window = int(OmegaConf.select(config, "loss.rollout.context", default=1)) + int(config.wm.num_preds) if rollout_loss else history_size + 1  # as training/lewm.py build_dataset; runs before 24.10.26 started their rollout from 1 real frame
   info = {"id": run if weights == "weights.pt" else f"{run}__{Path(weights).with_suffix('').as_posix().replace('/', '_')}", "run": run, "weights": weights,
-          "img_size": int(config.img_size), "history_size": history_size,
-          "dataset": str(config.data.dataset), "frameskip": int(config.data.frameskip), "window": int(OmegaConf.select(config, "loss.rollout.context", default=1)) + int(config.wm.num_preds) if rollout_loss else history_size + 1,  # as training/lewm.py build_dataset; runs before 24.10.26 started their rollout from 1 real frame
+          "img_size": img_size, "history_size": history_size,
+          "dataset": str(config.data.dataset), "frameskip": int(config.data.frameskip), "window": window,
           "seed": int(config.seed), "train_split": float(config.train_split), "val_split": float(config.val_split),
           "started": datetime.fromtimestamp((folder / "train_config.yaml").stat().st_mtime).isoformat(timespec="seconds")}
   return model, info
@@ -761,6 +765,13 @@ class ExhaustivePlanner:
               2, ..., 5. An imagined grid's distance to the goal grid: for each place the squared difference of its 768 numbers,
               added up over the 64 places. A place that already looks like the goal's adds about 0; a place that differs (the
               player not there yet, the key in the wrong look) adds a lot.
+    "tiles"   for WARC (models/warc, training/warc.py), which imagines the frames themselves. For every plan it predicts the frame after
+              move 1, 2, ..., 5 from the real frames before (slots before the level's start PAD_ID, as WARC learned at an episode's start),
+              each cell its most likely colour, fed back as the next frame (as WARC's player). An imagined frame's distance to the goal
+              frame: how many of its 4,096 cells have another colour than the goal's. Every cell counts the same, as every place with
+              "grid". Plans that share their first moves imagine the same frames up to there, so every distinct beginning is imagined
+              once (4 + 16 + ... + 1,024 frames instead of 5 x 1,024). Whole counts tie more often than grid distances: the tie rule
+              below then decides.
   With "grid", parameters.patch_tokens decides how much each place counts:
     "all"     every place counts the same.
     "steady"  a place counts 1 - change_rate, how often that place changed from one move to the next in training. The step bar
@@ -776,11 +787,16 @@ class ExhaustivePlanner:
     self.patch_tokens = getattr(parameters, "patch_tokens", "all")  # only for "grid": "all" = every place counts the same, "steady" = places that change on every move (the step bar) count almost nothing
     if self.distance == "grid" and getattr(model, "grid_predictor", None) is None:  # the grid distance needs a grid predictor; an S+D+T model has none
       raise ValueError("distance 'grid' needs a model trained with extensions.patch_joint (model.grid_predictor)")
+    if (self.distance == "tiles") != hasattr(model, "hist_n"):  # only WARC imagines frames (and has hist_n), and it has no latent or grid
+      raise ValueError("distance 'tiles' is the distance of a WARC model (models/warc), and a WARC model plans only with it")
     self.replan_every = min(parameters.replan_every, parameters.horizon)
-    self.history = min(parameters.history, model.grid_predictor.num_frames if self.distance == "grid" else model.predictor.pos_embedding.shape[1])  # most real frames a plan starts from (runs before 17 Dec: the grid predictor saw 1)
+    self.history = min(parameters.history, model.grid_predictor.num_frames if self.distance == "grid" else model.hist_n if self.distance == "tiles" else model.predictor.pos_embedding.shape[1])  # most real frames a plan starts from (runs before 17 Dec: the grid predictor saw 1)
     self.frames, self.moves = [np.asarray(grid).reshape(-1) for grid in played[0]], [int(move) for move in played[1]]  # the real frames so far and the move (1-4) played in each; the newest frame's move is still to come
     self.to_pixels = ArcGridToPixels(img_size)
-    self.goal = self.pixels([goal_grid])
+    if self.distance == "tiles":  # WARC compares colours, cell by cell: the goal frame as 64 x 64 colours
+      self.goal_tiles = torch.as_tensor(np.asarray(goal_grid).reshape(64, 64), device=parameters.device).long()
+    else:
+      self.goal = self.pixels([goal_grid])
     if self.distance == "grid":  # the goal frame's grid [64, 768]; computed once here, because a planner is made per waypoint and its goal never changes
       with torch.no_grad():
         self.goal_grid = model.encode_grid(self.goal[0])[0]
@@ -819,6 +835,28 @@ class ExhaustivePlanner:
         # better than another, except between plans whose costs differ only by rounding noise in the last digits (plans that share their first
         # moves). The branch that produced the paper's numbers divides, and without it the planner chose a different plan in 1 of 8 checks
         distance = grid_distance / one_move.clamp(min=1e-8)
+      elif self.distance == "tiles":  # WARC: imagine the frames themselves
+        from master_thesis.models.warc import PAD_ACTION, PAD_ID
+        n = self.model.hist_n
+        real_frames = torch.as_tensor(np.stack(self.frames[-real:]), device=self.device).long().view(real, 64, 64)
+        window = torch.cat([real_frames.new_full((n - real, 64, 64), PAD_ID), real_frames])[None]  # the real frames, the current one last; before the level's start PAD_ID  [1, n, 64, 64]
+        between = torch.tensor([PAD_ACTION] * (n - real) + [(move, -1, -1) for move in self.moves[len(self.moves) - real + 1:]], device=self.device).view(1, n - 1, 3)  # the moves played between them as (id, x, y)  [1, n - 1, 3]
+        steps = []  # after move k: the distance to the goal of every distinct beginning of k moves  [4^k]
+        for _ in range(self.sequences.shape[1]):
+          window, between = window.repeat_interleave(len(ACTIONS), dim=0), between.repeat_interleave(len(ACTIONS), dim=0)  # every beginning continued with each move,
+          moves = torch.arange(1, len(ACTIONS) + 1, device=self.device).repeat(len(window) // len(ACTIONS))  # ACTION1-4, in the order of self.sequences
+          clicks = torch.full_like(moves, -1)  # no click (x, y)
+          history = dict(hist_obs=window, hist_action_ids=between[..., 0], hist_action_xs=between[..., 1], hist_action_ys=between[..., 2])
+          with torch.autocast("cuda", dtype=torch.bfloat16, enabled=torch.device(self.device).type == "cuda"):  # as WARC's player: bf16 on the GPU, the logits in float32,
+            logits = self.model.forward_dynamics(window[:, -1], None, moves, clicks, clicks, **history).float()
+          if not torch.isfinite(logits).all():  # and once more in float32 if bf16 overflowed
+            logits = self.model.forward_dynamics(window[:, -1], None, moves, clicks, clicks, **history).float()
+          imagined = logits.argmax(dim=1)  # every cell's most likely colour: the imagined next frame  [4^k, 64, 64]
+          steps.append((imagined != self.goal_tiles).sum(dim=(-2, -1)).float())  # cells with another colour than the goal's
+          window = torch.cat([window[:, 1:], imagined[:, None]], dim=1)  # the imagined frame becomes the newest of the window
+          between = torch.cat([between[:, 1:], torch.stack([moves, clicks, clicks], dim=-1)[:, None]], dim=1)
+        # plan i (row i of self.sequences) begins with beginning i // 4^(horizon - k) of k moves -> its distance after move 1, 2, ..., 5  [1024, 5]
+        distance = torch.stack([step.repeat_interleave(len(self.sequences) // len(step)) for step in steps], dim=1)
       else:
         info = {name: value.unsqueeze(1).expand(1, count, *value.shape[1:]) for name, value in (("pixels", self.pixels(self.frames[-real:])), ("goal", self.goal), ("action", self.dummy_action))}  # the same start for every sequence, as CategoricalCEMSolver passes it
         self.model.get_cost(info, torch.cat([past.expand(1, count, -1, -1), self.candidates], dim=2))  # imagines every sequence at once (after the moves already played); fills info["predicted_emb"] and info["goal_emb"]

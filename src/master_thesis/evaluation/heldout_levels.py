@@ -29,7 +29,7 @@ events: does the model foresee the small things that decide the game? (needs a g
     part 2  how highly the planner's distance ranks the solution's own moves among all 1,024 plans of 5 moves
   The planner can only plan through a key change or a refill if the model imagines it, so this explains the misses of the planning test.
 
-Usage: python -m master_thesis.evaluation.heldout_levels <weights.pt> [<weights.pt> ...] [--tests planning events] [--distance grid|latent]
+Usage: python -m master_thesis.evaluation.heldout_levels <weights.pt> [<weights.pt> ...] [--tests planning events] [--distance grid|latent|tiles]
        [--patch-tokens all|steady] [--levels 57,107] [--device cuda]
 """
 import argparse
@@ -67,7 +67,7 @@ def main() -> None:
   parser = argparse.ArgumentParser(description="Tests on the 20 held-out synthetic ls20 levels: planning and grid events")
   parser.add_argument("checkpoints", nargs="+", help="weights files (absolute, or relative to models/lewm)")
   parser.add_argument("--tests", nargs="+", choices=["planning", "events"], default=["planning", "events"])
-  parser.add_argument("--distance", choices=["grid", "latent"], default="grid", help="planning: what the planner measures the distance to a waypoint with")
+  parser.add_argument("--distance", choices=["grid", "latent", "tiles"], default="grid", help="planning: what the planner measures the distance to a waypoint with (tiles: WARC runs, --tests planning)")
   parser.add_argument("--patch-tokens", choices=["all", "steady"], default="all", help="planning with distance grid: every place alike, or 1 - how often it changes")
   parser.add_argument("--levels", default=None, help="comma-separated levels (default: the 20 held-out ones)")
   parser.add_argument("--device", default="cuda")

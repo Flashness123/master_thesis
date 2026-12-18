@@ -1,0 +1,74 @@
+# @package _global_
+# WARC (arXiv:2611.12324) trained on our data: the tile-space baseline (training/warc.py, models/warc).
+# Data path as run A (train/arc_lewm with the rollout loss): same windows, episode split, sampler and batch of windows.
+# Model and training as WARC's offline_train.py.
+
+defaults:
+  - /data: arc_ls20
+  - override /hydra/job_logging: stdout
+  - _self_
+
+run_name: warc_${data.game}_${data.dataset}  # warc.py saves to models/warc/<run_name>_<MMDD-HHMM>
+
+hydra:
+  output_subdir: null
+  run:
+    dir: .
+seed: 3072  # as run A: the same episode split
+window: 8  # frames per window = run A's loss.rollout.context 3 + wm.num_preds 5, so the windows (and the split, which drops episodes without one) are A's
+checkpoint_every_steps: 10000  # checkpoints/step<N>.ckpt (resumable) + weights_step<N>.pt
+schedule_steps: null  # length of the learning-rate schedule; null = trainer.max_steps
+resume_from: null  # a full checkpoint (checkpoints/step<N>.ckpt) to continue from
+
+train_split: 0.8
+val_split: 0.1
+sampling:
+  success_probability_sampling: 0.1  # as run A
+
+augment: true  # WARC's views: rotations/flips with the moves renamed and colour permutations, one per move (training steps only)
+num_color_permute: 9  # WARC: 9 fixed colour permutations per trajectory and transform
+
+model:  # WARC's published model (UNIFIED_DEFAULTS, hist_n 3, patch 2): 35.3M parameters
+  _target_: master_thesis.models.warc.WarcWM
+  hist_n: 3
+  image_size: 64
+  num_colors: 16
+  patch_size: 2
+  embed_dim: 512
+  depth: 10
+  num_heads: 8
+  mlp_dim: 512
+  dropout: 0.1
+  num_actions: 8
+  checkpoint_blocks: true  # ours: recompute the blocks in the backward pass, ~640 moves of 1024 tokens fit one GPU (WARC spread 516 over 6)
+
+optimizer:  # MuonWithAdamW: Muon on the blocks' matrices except ada_mod, AdamW on the rest (WARC's offline_train.py)
+  lr: 3e-4
+  weight_decay: 0.0
+  momentum: 0.95
+  nesterov: true
+  adjust_lr_fn: match_rms_adamw
+warmup_fraction: 0.2  # WARC: warmup epochs // 5, then cosine to 0
+compile: true  # torch.compile the blocks (WARC compiles too): fuses the many elementwise operations, the same results
+
+trainer:
+  max_epochs: -1
+  max_steps: 120000
+  check_val_every_n_epoch: null
+  val_check_interval: 10000
+  limit_val_batches: 200
+  enable_checkpointing: false
+  accelerator: gpu
+  devices: 1
+  precision: bf16-mixed
+  gradient_clip_val: 1.0  # WARC: clip_grad_norm_ 1.0
+  log_every_n_steps: 50
+
+loader:
+  batch_size: 128  # windows per step, as run A (~640 moves)
+  num_workers: 12
+  shuffle: true
+  drop_last: true
+  persistent_workers: true
+  prefetch_factor: 2
+  pin_memory: true
