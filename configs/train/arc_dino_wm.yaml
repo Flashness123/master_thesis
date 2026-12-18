@@ -1,0 +1,84 @@
+# @package _global_
+# DINO-WM (arXiv:2411.04983) trained on our data: the pretrained-encoder baseline (training/dino_wm.py, models/dino_wm).
+# Data path as run A (train/arc_lewm): same table, episode split and sampler; DINO-WM's 4-frame windows, 32 per step.
+# Model and training as DINO-WM's conf/train.yaml (encoder dino, predictor vit, action_encoder proprio), without decoder and proprio.
+
+defaults:
+  - /data: arc_ls20
+  - override /hydra/job_logging: stdout
+  - _self_
+
+run_name: dino_wm_${data.game}_${data.dataset}  # dino_wm.py saves to models/dino_wm/<run_name>_<MMDD-HHMM>
+
+hydra:
+  output_subdir: null
+  run:
+    dir: .
+seed: 3072  # as run A: the episode split
+img_size: 224  # upstream img_size: frames drawn at 224 pixels (training/lewm.py ArcGridToPixels), 3.5 pixels per ARC cell
+checkpoint_every_steps: 40000  # checkpoints/step<N>.ckpt (resumable) + weights_step<N>.pt; 40k steps x 32 windows = our 10k x 128
+resume_from: null  # a full checkpoint (checkpoints/step<N>.ckpt) to continue from
+float32_matmul_precision: high  # TF32 matrix products (upstream: plain float32); only the rounding differs
+
+train_split: 0.8
+val_split: 0.1
+sampling:
+  success_probability_sampling: 0.1  # as run A
+
+model:  # ~22M frozen DINOv2 ViT-S/14 + 19.7M predictor + 100 action-encoder parameters
+  _target_: master_thesis.models.dino_wm.VWorldModel
+  image_size: ${img_size}
+  num_hist: 3
+  num_pred: 1
+  action_dim: 10  # upstream action_emb_dim
+  concat_dim: 1
+  num_action_repeat: 1
+  train_encoder: false
+  train_predictor: true
+  encoder_image_size: 224  # DINOv2 gets the frames as drawn: 16 x 16 patches of exactly 4 x 4 cells (upstream resizes to 196 for its decoder, which we leave out)
+  encoder:
+    _target_: master_thesis.models.dino_wm.DinoV2Encoder
+    name: dinov2_vits14
+    feature_key: x_norm_patchtokens
+  action_encoder:
+    _target_: master_thesis.models.dino_wm.ProprioceptiveEmbedding
+    num_frames: 1
+    tubelet_size: 1
+    in_chans: 9  # run A's action numbers (training/lewm.py ArcActionEncoding)
+    emb_dim: 10  # upstream action_emb_dim
+    use_3d_pos: false
+  predictor:
+    _target_: master_thesis.models.dino_wm.ViTPredictor
+    num_patches: 256  # (encoder_image_size // 14) ** 2 (upstream: 196)
+    num_frames: 3  # num_hist
+    dim: 394  # DINOv2's 384 + action_emb_dim 10 (upstream also + proprio_emb_dim 10)
+    depth: 6
+    heads: 16
+    mlp_dim: 2048
+    dropout: 0.1
+    emb_dropout: 0
+    pool: mean
+
+optimizer:
+  lr: 5e-4  # upstream predictor_lr = action_encoder_lr; AdamW otherwise torch's defaults (weight decay 0.01)
+
+trainer:
+  max_epochs: -1
+  max_steps: 120000  # = our 30k steps of 128 windows
+  check_val_every_n_epoch: null
+  val_check_interval: 40000
+  limit_val_batches: 800  # 25,600 windows, as run A's 200 x 128
+  enable_checkpointing: false
+  accelerator: gpu
+  devices: 1
+  precision: 32-true  # upstream: float32 (accelerate without mixed precision)
+  log_every_n_steps: 50
+
+loader:
+  batch_size: 32  # upstream batch_size
+  num_workers: 8
+  shuffle: true
+  drop_last: true
+  persistent_workers: true
+  prefetch_factor: 2
+  pin_memory: true

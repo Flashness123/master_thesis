@@ -18,7 +18,7 @@ import os
 from datetime import datetime
 from pathlib import Path
 
-MODEL_KINDS = ("lewm", "ppo", "d_jepa", "warc")  # allowed sub-folders of models/ (d_jepa: rankers fitted on top of a LeWM checkpoint, training/d_jepa.py; warc: the tile-space baseline, training/warc.py)
+MODEL_KINDS = ("lewm", "ppo", "d_jepa", "warc", "dino_wm")  # allowed sub-folders of models/ (d_jepa: rankers fitted on top of a LeWM checkpoint, training/d_jepa.py; warc: the tile-space baseline, training/warc.py; dino_wm: the pretrained-encoder baseline, training/dino_wm.py)
 
 
 def stablewm_home() -> Path:

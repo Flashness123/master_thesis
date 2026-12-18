@@ -292,7 +292,7 @@ def replay_episodes_of_level(task):
 
 def load_checkpoint(checkpoint: str, device: str):
   """
-  Rebuild a trained LeWM (or WARC, training/warc.py: give the absolute path) from a weights file, and read how it was trained, recreate its data splits.
+  Rebuild a trained LeWM (or WARC, training/warc.py, or DINO-WM, training/dino_wm.py: give the absolute path) from a weights file, and read how it was trained, recreate its data splits.
   From train_config.yaml we need the image size the encoder expects, how many past latents the predictor looks at,
   the training dataset, and everything that decided the train/val - we keep these information in memory and discard the later
   """
@@ -320,6 +320,8 @@ def load_checkpoint(checkpoint: str, device: str):
   config = OmegaConf.load(folder / "train_config.yaml")  # how the run was trained: from it, what the evaluations need to know about the model
   if hasattr(model, "hist_n"):  # WARC: colour cells in, no image size; it sees hist_n frames; its windows are set in its config
     history_size, img_size, window = model.hist_n, None, int(config.window)
+  elif hasattr(model, "num_hist"):  # DINO-WM: frames drawn as LeWM's; it sees num_hist frames; windows of num_hist + num_pred frames
+    history_size, img_size, window = model.num_hist, int(config.img_size), int(config.window)
   else:
     history_size, img_size = int(config.wm.history_size), int(config.img_size)
     rollout_loss = bool(OmegaConf.select(config, "extensions.rollout_loss", default=False))  # older runs have no extensions block: they used the one-step loss
@@ -772,6 +774,11 @@ class ExhaustivePlanner:
               "grid". Plans that share their first moves imagine the same frames up to there, so every distinct beginning is imagined
               once (4 + 16 + ... + 1,024 frames instead of 5 x 1,024). Whole counts tie more often than grid distances: the tie rule
               below then decides.
+    "patches" for DINO-WM (models/dino_wm, training/dino_wm.py), which imagines the frozen DINOv2's patch tokens of every frame. For
+              every plan its predictor imagines the tokens after move 1, 2, ..., 5 from the real frames before (up to num_hist, each with
+              the move played in it), each imagined frame fed back with the plan's next move (as DINO-WM's rollout). An imagined frame's
+              distance to the goal frame: the mean squared difference of their tokens (DINO-WM's planning objective). Shared beginnings
+              are imagined once, as with "tiles".
   With "grid", parameters.patch_tokens decides how much each place counts:
     "all"     every place counts the same.
     "steady"  a place counts 1 - change_rate, how often that place changed from one move to the next in training. The step bar
@@ -789,8 +796,10 @@ class ExhaustivePlanner:
       raise ValueError("distance 'grid' needs a model trained with extensions.patch_joint (model.grid_predictor)")
     if (self.distance == "tiles") != hasattr(model, "hist_n"):  # only WARC imagines frames (and has hist_n), and it has no latent or grid
       raise ValueError("distance 'tiles' is the distance of a WARC model (models/warc), and a WARC model plans only with it")
+    if (self.distance == "patches") != hasattr(model, "num_hist"):  # only DINO-WM (num_hist) imagines DINOv2 patch tokens, and it has no latent or grid
+      raise ValueError("distance 'patches' is the distance of a DINO-WM model (models/dino_wm), and a DINO-WM model plans only with it")
     self.replan_every = min(parameters.replan_every, parameters.horizon)
-    self.history = min(parameters.history, model.grid_predictor.num_frames if self.distance == "grid" else model.hist_n if self.distance == "tiles" else model.predictor.pos_embedding.shape[1])  # most real frames a plan starts from (runs before 17 Dec: the grid predictor saw 1)
+    self.history = min(parameters.history, model.grid_predictor.num_frames if self.distance == "grid" else model.hist_n if self.distance == "tiles" else model.num_hist if self.distance == "patches" else model.predictor.pos_embedding.shape[1])  # most real frames a plan starts from (runs before 17 Dec: the grid predictor saw 1)
     self.frames, self.moves = [np.asarray(grid).reshape(-1) for grid in played[0]], [int(move) for move in played[1]]  # the real frames so far and the move (1-4) played in each; the newest frame's move is still to come
     self.to_pixels = ArcGridToPixels(img_size)
     if self.distance == "tiles":  # WARC compares colours, cell by cell: the goal frame as 64 x 64 colours
@@ -800,6 +809,9 @@ class ExhaustivePlanner:
     if self.distance == "grid":  # the goal frame's grid [64, 768]; computed once here, because a planner is made per waypoint and its goal never changes
       with torch.no_grad():
         self.goal_grid = model.encode_grid(self.goal[0])[0]
+    if self.distance == "patches":  # the goal frame's DINOv2 patch tokens [256, 384] (at 224 pixels), once per planner as the grid
+      with torch.no_grad():
+        self.goal_patches = model.encode_obs(self.goal)[0, 0]
     self.dummy_action = torch.zeros(1, 1, ACTION_DIM, device=parameters.device)  # JEPA.get_cost needs an action entry; the imagined plans replace it
     self.queue = []  # the actions of the current plan still to play
     self.sequences = torch.tensor(list(itertools.product(range(len(ACTIONS)), repeat=parameters.horizon)), device=parameters.device)  # all plans: every combination of 5 moves out of the 4 (numbered 0-3 here), 4^5 = 1,024 rows: [0,0,0,0,0], [0,0,0,0,1], ..., [3,3,3,3,3]  [1024, 5]
@@ -857,6 +869,18 @@ class ExhaustivePlanner:
           between = torch.cat([between[:, 1:], torch.stack([moves, clicks, clicks], dim=-1)[:, None]], dim=1)
         # plan i (row i of self.sequences) begins with beginning i // 4^(horizon - k) of k moves -> its distance after move 1, 2, ..., 5  [1024, 5]
         distance = torch.stack([step.repeat_interleave(len(self.sequences) // len(step)) for step in steps], dim=1)
+      elif self.distance == "patches":  # DINO-WM: imagine DINOv2's patch tokens
+        model, moves = self.model, torch.eye(len(ACTIONS), ACTION_DIM, device=self.device)  # ACTION1-4 as LeWM's 9 numbers  [4, 9]
+        played = torch.cat([past[0, 0], moves[:1]])[None]  # the moves played in the real frames; the current frame's (a placeholder here) is each plan's first move below  [1, real, 9]
+        window = model.encode(self.pixels(self.frames[-real:]), played)  # the real frames' tokens, each with its move appended  [1, real, 256, 394]
+        steps = []  # after move k: the distance to the goal of every distinct beginning of k moves  [4^k]
+        for _ in range(self.sequences.shape[1]):
+          window = window.repeat_interleave(len(ACTIONS), dim=0)  # every beginning continued with each move,
+          model.replace_actions_from_z(window[:, -1:], moves.repeat(len(window) // len(ACTIONS), 1)[:, None])  # in place: the newest frame gets the move, in the order of self.sequences
+          imagined = torch.cat([model.predict(part)[:, -1:] for part in window.split(128)])  # the frame after it (128 windows at a time: the attention over 3 x 256 tokens)  [4^k, 1, 256, 394]
+          steps.append((imagined[:, 0, :, :-model.action_dim] - self.goal_patches).square().mean(dim=(-2, -1)))  # DINO-WM's objective: the mean squared difference of the tokens
+          window = torch.cat([window, imagined], dim=1)[:, -model.num_hist:]  # the imagined frame becomes the newest of the window (its move is set in the next round)
+        distance = torch.stack([step.repeat_interleave(len(self.sequences) // len(step)) for step in steps], dim=1)  # as with "tiles"  [1024, 5]
       else:
         info = {name: value.unsqueeze(1).expand(1, count, *value.shape[1:]) for name, value in (("pixels", self.pixels(self.frames[-real:])), ("goal", self.goal), ("action", self.dummy_action))}  # the same start for every sequence, as CategoricalCEMSolver passes it
         self.model.get_cost(info, torch.cat([past.expand(1, count, -1, -1), self.candidates], dim=2))  # imagines every sequence at once (after the moves already played); fills info["predicted_emb"] and info["goal_emb"]
