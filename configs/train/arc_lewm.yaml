@@ -95,8 +95,10 @@ loss:
   action:  # extensions.delta_jepa
     weight: 0.5  # lambda of Delta-JEPA's action loss. Chosen so the action term (~0.5 * 0.6 at convergence) is the same order as the SIGReg term (0.09 * ~1.7);
                 # the paper's 10-50 is for an MSE on continuous actions, ours is a cross-entropy that starts near ln 7 = 1.95
-    only_visible: true  # ask only for the actions of visible moves (data.changes.min_changed): a blocked move looks the same whichever direction was pressed.
-                        # false = every move (ablation). Older runs had min_changed_cells: 10 here instead (the same as true)
+    only_visible: false  # false: ask for the action of every move, blocked ones included. true = only visible moves (data.changes.min_changed), since a
+                         # blocked move looks the same whichever direction was pressed. Since 18 Dec 2026 false: run A again with every move (no-min
+                         # ablation, job 4665598) planned as well as A (held-out chained 97 / independent 137 of 150, levels 9 of 20; A: 94 / 136 / 7),
+                         # so the mask and its per-game threshold are not needed. Runs before had true (older ones min_changed_cells: 10, the same)
   sigreg:
     weight: 0.09
     kwargs:
