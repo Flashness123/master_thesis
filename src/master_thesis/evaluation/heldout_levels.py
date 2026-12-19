@@ -7,7 +7,8 @@ sees frames; the facts are only used to score and to sort moves.
 planning: can the model play levels it has never seen?
   The model plays through the planner, and the game's facts decide whether it got where it should.
   1. Every 5th frame of a solution is a waypoint (and the last frame, where the level is completed).
-  2. The planner gets the waypoint's frame as its goal and at most 15 moves to get there.
+  2. The planner gets the waypoint's frame as its goal and at most 15 moves to get there. It plans 5 moves and plays the first
+     --replan-every of them (5: the whole plan, as LeWM and DINO-WM's CEM; 1: one move), then plans again.
   3. The waypoint counts as reached when the game's facts equal the solution's at that point (FACTS; the step bar never counts):
        ls20  player cell, key (shape, colour, rotation), refills left, lives, goal, level
        tu93  the exact situation: player node and facing, every sentry and patroller (node and facing; removed ones are gone), the move
@@ -72,7 +73,7 @@ from master_thesis.environments.arc_games.arc_collection import reset_at_level
 from master_thesis.environments.arc_games.levelgen import make_game
 from master_thesis.evaluation import lewm_analysis as la
 from master_thesis.paths import arc_environments_dir
-from master_thesis.training.lewm import ArcGridToPixels
+from master_thesis.training.lewm import ArcGridToPixels, arc_colours
 
 FACTS = {  # per game the engine facts that must all equal the solution's for a waypoint to count as reached (the step bar is never one of them)
   "ls20": ("level", "player_x", "player_y", "key_shape", "key_color", "key_rotation", "refills_left", "lives", "goal_x", "goal_y"),
@@ -142,6 +143,7 @@ def main() -> None:
   parser.add_argument("--tests", nargs="+", choices=["planning", "events"], default=["planning", "events"])
   parser.add_argument("--distance", choices=["grid", "latent", "tiles", "patches"], default="grid", help="planning: what the planner measures the distance to a waypoint with (tiles: WARC runs, patches: DINO-WM runs, --tests planning)")
   parser.add_argument("--patch-tokens", choices=["all", "steady"], default="all", help="planning with distance grid: every place alike, or 1 - how often it changes")
+  parser.add_argument("--replan-every", type=int, default=5, help="planning: moves of a plan played before planning again (5 = the whole plan, as LeWM's and DINO-WM's CEM; 1 = plan 5, play 1, plan again)")
   parser.add_argument("--levels", default=None, help="comma-separated levels (default: the game's 20 held-out ones)")
   parser.add_argument("--device", default="cuda")
   cli = parser.parse_args()
@@ -203,7 +205,7 @@ def main() -> None:
     net, info = la.load_checkpoint(checkpoint, device)
 
     if "planning" in cli.tests:
-      parameters = argparse.Namespace(**la.EXPERIMENT_PARAMETERS["full"], device=device, distance=cli.distance, patch_tokens=cli.patch_tokens, actions=actions)  # the standard planner settings (plans of 5 moves, replan every 5, cost = closest approach, waypoint every 5) + the distance and the game's moves
+      parameters = argparse.Namespace(**{**la.EXPERIMENT_PARAMETERS["full"], "replan_every": cli.replan_every}, device=device, distance=cli.distance, patch_tokens=cli.patch_tokens, actions=actions)  # the standard planner settings (plans of 5 moves, cost = closest approach, waypoint every 5) + how many moves are played per plan, the distance and the game's moves
       # the frame numbers of a solution's waypoints: every 5th frame, plus the last one (the level completed) if it isn't one already; e.g. 23 frames -> [5, 10, 15, 20, 22]
       waypoints = lambda count: list(range(parameters.waypoint_every, count, parameters.waypoint_every)) + ([count - 1] if (count - 1) % parameters.waypoint_every else [])
       loosely = {  # the loose count: the player's facts reached, whatever the autonomous movers did (see the module docstring)
@@ -267,7 +269,7 @@ def main() -> None:
             misses[key] = misses.get(key, 0) + 1
         rows.append((level, len(targets), chained, independent, loose_count, chained == len(targets)))  # level, waypoints, chained reached, independent reached, independent loosely reached, completed (the chain reached them all)
       total = sum(row[1] for row in rows)  # all waypoints of all levels
-      say(f"{info['id']} {name} planning [{cli.distance}, {cli.patch_tokens} tokens]: chained {sum(row[2] for row in rows)}/{total}, independent {sum(row[3] for row in rows)}/{total}, "
+      say(f"{info['id']} {name} planning [{cli.distance}, {cli.patch_tokens} tokens, replan every {cli.replan_every}]: chained {sum(row[2] for row in rows)}/{total}, independent {sum(row[3] for row in rows)}/{total}, "
           f"independent loosely {sum(row[4] for row in rows)}/{total}, levels completed {sum(row[5] for row in rows)}/{len(rows)} | "
           + " ".join(f"L{level} {chained}/{independent}/{loose}/{count}" for level, count, chained, independent, loose, _ in rows))  # per level chained / independent / loosely / waypoints
       say(f"{info['id']}: independent waypoints by what the solution's stretch did (missed / missed loosely / all): "
@@ -280,7 +282,7 @@ def main() -> None:
       if getattr(net, "grid_predictor", None) is None:  # this test looks at the imagined grid, so the model needs a grid predictor
         raise ValueError(f"{info['id']} has no grid predictor (train it with extensions.patch_joint)")
       with torch.no_grad():  # only imagining, no training: no gradients
-        to_pixels = ArcGridToPixels(info["img_size"])
+        to_pixels = ArcGridToPixels(info["img_size"], arc_colours(net))
         one_hot = lambda moves: torch.nn.functional.one_hot(torch.as_tensor(moves, device=device).long() - 1, la.ACTION_DIM).float()  # moves as LeWM's 9 numbers each: move 1 -> [1, 0, 0, 0, 0, 0, 0, 0, 0], ...
         imagine = lambda grids, moves: net.rollout_grid(grids, net.action_encoder(one_hot(moves)))  # from real grids [S, F, 64, 768] (the start frame last), the moves played in them and then the K moves to imagine [S, F - 1 + K] -> the grid after each of the K moves [S, K, 64, 768]
         frames = net.grid_predictor.num_frames  # like the planner, every imagination starts from the start frame and up to frames - 1 real frames before it

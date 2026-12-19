@@ -2,6 +2,7 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 from einops import rearrange
+from torch.utils.checkpoint import checkpoint
 
 def modulate(x, shift, scale):
     """AdaLN-zero modulation = LayerNorm but the parameters come again form a condition vector, so n an action-conditioned world model, different actions can produce different scaling and shifting parameters, even when the input observation is identical"""
@@ -217,76 +218,108 @@ class GridPredictor(nn.Module):
     """
     The patch world model imagines the 8x8 grid of the encoder's patch tokens one move ahead - used to be able to attend to details.
 
-    GETS:    which encoder output to read (layer 6; 16 x 16 patch tokens of 192 numbers), the size of the network (slot_dim, width, depth,
-             heads, dim_head, mlp_dim), the size of the action latent (cond_dim), how many frames it sees (num_frames: the current one and
-             up to num_frames - 1 before it, as the latent predictor's history) and whether it also has the change output (change_output,
-             extensions.grid_change).
-    DOES:    stack() creates the grid that is predicted and that the planner compares: 64 places, each the 2x2 patch tokens under it side by side, normalised - done to save computation during attention
-             forward() predicts how every place changes after a move: full attention between all the 64 patches to see information form far away; Predictor starts as "nothing changes" and learns only the changes.
+    GETS:    which encoder output to read (layer 6; 16 x 16 patch tokens of 192 numbers), how many patch tokens per side make one place
+             (stack: 2 = 2 x 2 tokens, today's 64 places of 8 x 8 cells; 1 = every token is a place, the scaled model's 1,024 places of 2 x 2 cells
+             at 32 x 32 tokens), the size of the network (slot_dim, width, depth, heads, dim_head, mlp_dim), the size of the action latent
+             (cond_dim), how many frames it sees (num_frames: the current one and up to num_frames - 1 before it, as the latent predictor's
+             history), whether it also has the change output (change_output, extensions.grid_change), how the history goes in (fold_history)
+             and whether the blocks are recomputed in the backward pass (checkpoint_blocks: the same gradients, less memory, as WARC's port).
+    DOES:    stack() creates the grid that is predicted and that the planner compares: one place per stack x stack patch tokens, their tokens side by side, normalised - done to save computation during attention
+             forward() predicts how every place changes after a move: full attention between all places to see information from far away; Predictor starts as "nothing changes" and learns only the changes.
+             The history, two ways:
+               fold_history false -- every frame's places are their own tokens (num_frames x places tokens), a token sees its own frame and
+                                     the earlier ones; one condition per frame (its move)
+               fold_history true  -- as WARC (models/warc: its patch convolution over hist_n frames): per place the num_frames frames' readings
+                                     side by side (frames missing before the start: a learned pad) become ONE token, so attention runs over the
+                                     places only; one condition per sample: the move + w_hist of the earlier moves (WARC's names; zero at the start)
              change_rate (kept by the training step) says how often each place changes, so the planner can turn down clocks such as the step bar.
              With change_output, forward(..., with_change=True) also says per place whether it changes in this move (one logit), which training
              grades against the frames; the planner doesn't use it.
-    RETURNS: (forward) the grid after the move [N, 64, 768]; with with_change also the change logits [N, 64].
+    RETURNS: (forward) the grid after the move [N, places, stack^2 * token_dim] (today [N, 64, 768]); with with_change also the change logits [N, places].
     """
 
 
 
 
     def __init__(self, *, token_dim=192, layer=6, patches=16, slot_dim=64, width=256, depth=6, heads=8, dim_head=32, mlp_dim=1024, cond_dim=192, num_frames=1,
-                 dropout=0.0, change_output=False):
+                 dropout=0.0, change_output=False, stack=2, fold_history=False, checkpoint_blocks=False):
         super().__init__()
         self.layer, self.patches, self.token_dim, self.num_frames = layer, patches, token_dim, num_frames
-        self.tokens = (patches // 2) ** 2  # 64 grid tokens
+        self.stack_side, self.fold_history, self.checkpoint_blocks = stack, fold_history, checkpoint_blocks
+        self.quarters = stack * stack  # patch tokens per place: 4 (2 x 2), or 1 when every token is a place
+        self.tokens = (patches // stack) ** 2  # places: 64 grid tokens; 1,024 for the scaled model
         self.slot = nn.Linear(token_dim, slot_dim)  # one layer that reads each of the four patch tokens of a place, with the same weights for all four. An object then looks the same whichever quarter it sits in
-        self.join = nn.Linear(4 * slot_dim, width)  # joins the four 64-number readings into one 256-number vector per place. Its weights are different for each quarter, so which quarter held what is kept
+        self.join = nn.Linear((num_frames if fold_history else 1) * self.quarters * slot_dim, width)  # joins the four 64-number readings into one 256-number vector per place. Its weights are different for each quarter, so which quarter held what is kept; folded also for each frame
         self.position = nn.Parameter(torch.randn(1, self.tokens, width) * 0.02)  # per place
         self.condition = nn.Linear(cond_dim, width)  # turns the move's action latent 192 into the 256-number condition c that each block's AdaLN reads
         self.blocks = nn.ModuleList([SpatialConditionalBlock(width, heads, dim_head, mlp_dim, dropout) for _ in range(depth)]) # the 6 blocks, each with attention over places plus an MLP, steered by c
         self.norm = nn.LayerNorm(width)
-        self.out = nn.Linear(width, 4 * token_dim)
+        self.out = nn.Linear(width, self.quarters * token_dim)
         self.change_out = nn.Linear(width, 1) if change_output else None  # per place: does it change in this move (extensions.grid_change); zero at the start (p = 0.5 everywhere)
-        self.frame_position = nn.Parameter(torch.randn(1, num_frames, 1, width) * 0.02)  # per frame of the history
+        if not fold_history:
+            self.frame_position = nn.Parameter(torch.randn(1, num_frames, 1, width) * 0.02)  # per frame of the history
         self.mixers = nn.ModuleList([nn.Conv2d(width, width, 3, padding=1, groups=width) for _ in range(depth)])  # one 3×3 convolution per block, run over the 8×8 arrangement of places, meant as an additional bias towards local effects, didnt have any effect, kept for legacy functionality - can be removed if no models loaded
         for module in (self.out, *self.mixers, *([self.change_out] if change_output else [])):  # zero at the start: "nothing changes"
             nn.init.zeros_(module.weight)
             nn.init.zeros_(module.bias)
-        self.register_buffer("mean", torch.zeros(4 * token_dim))
-        self.register_buffer("std", torch.ones(4 * token_dim))
+        if fold_history:  # WARC's padding and action history (models/warc: PAD_ID, PAD_ACTION, w_hist)
+            self.pad = nn.Parameter(torch.randn(self.quarters * slot_dim) * 0.02)  # the reading of a frame missing from the history (before the start)
+            self.pad_action = nn.Parameter(torch.randn(cond_dim) * 0.02)  # the move in such a frame
+            self.w_hist = nn.Linear((num_frames - 1) * cond_dim, width, bias=False) if num_frames >= 2 else None  # the earlier moves side by side -> added to the condition
+            if self.w_hist is not None:
+                nn.init.zeros_(self.w_hist.weight)  # as WARC: at the start only the current move conditions
+        self.register_buffer("mean", torch.zeros(self.quarters * token_dim))
+        self.register_buffer("std", torch.ones(self.quarters * token_dim))
         self.register_buffer("change_rate", torch.zeros(self.tokens))
 
     def stack(self, patch_tokens):
         """
-        turns the encoder's 256 patch tokens into the 64 grid tokens 8x8 x (2×2)
+        turns the encoder's patch tokens into the grid's places: 256 tokens -> 64 places 8x8 x (2×2); with stack 1 every token is a place
         GETS:    patch_tokens -- [N, patches * patches, token_dim] (row by row, without the CLS token).
-        RETURNS: the normalised grid [N, (patches / 2)^2, 4 * token_dim]: per 2 x 2 block its tokens side by side (top-left, top-right,
-                 bottom-left, bottom-right), the blocks row by row.
+        RETURNS: the normalised grid [N, (patches / stack)^2, stack^2 * token_dim]: per stack x stack block its tokens side by side (top-left,
+                 top-right, bottom-left, bottom-right), the blocks row by row.
         """
-        side = self.patches // 2
-        blocks = patch_tokens.reshape(-1, side, 2, side, 2, self.token_dim).permute(0, 1, 3, 2, 4, 5).reshape(-1, side * side, 4 * self.token_dim)
+        side, k = self.patches // self.stack_side, self.stack_side
+        blocks = patch_tokens.reshape(-1, side, k, side, k, self.token_dim).permute(0, 1, 3, 2, 4, 5).reshape(-1, side * side, k * k * self.token_dim)
         return (blocks - self.mean) / self.std
 
     def forward(self, grids, act_emb, with_change=False, every_frame=False):
         """
         the last T frames' grids + the moves taken in them → the grid after the last move
-        GETS:    grids -- normalised grids [N, T, 64, 4 * token_dim] of T <= num_frames frames, oldest first, real or imagined; act_emb -- the action latents
-                 of the moves taken in them [N, T, cond_dim]; with_change -- also return the change logits (needs change_output);
-                 every_frame -- answer at every frame, not only the last: at frame t from frames 0..t (a frame only looks back), so one pass
-                 answers from 1, 2, ..., T frames, as DINO-WM and LeWM train every history length at once (the grid change loss).
-        RETURNS: the grid after the last frame's move [N, 64, 4 * token_dim]; with with_change also per place the logit of "changes in this move" [N, 64].
-                 With every_frame both get a frame axis: [N, T, 64, 4 * token_dim] and [N, T, 64], entry t for frame t's move.
+        GETS:    grids -- normalised grids [N, T, places, stack^2 * token_dim] (today [N, T, 64, 768]) of T <= num_frames frames, oldest first, real
+                 or imagined; act_emb -- the action latents of the moves taken in them [N, T, cond_dim]; with_change -- also return the change
+                 logits (needs change_output); every_frame -- answer at every frame, not only the last: at frame t from frames 0..t (a frame only
+                 looks back), so one pass answers from 1, 2, ..., T frames, as DINO-WM and LeWM train every history length at once (the grid
+                 change loss; not with fold_history, where every move is its own sample).
+        RETURNS: the grid after the last frame's move [N, places, stack^2 * token_dim]; with with_change also per place the logit of "changes in this
+                 move" [N, places]. With every_frame both get a frame axis: [N, T, places, stack^2 * token_dim] and [N, T, places], entry t for frame t's move.
         """
         count, frames = grids.shape[:2]
-        x = self.join(self.slot(grids.unflatten(-1, (4, self.token_dim))).flatten(-2)) + self.position[:, None]  # each place's 768 numbers split back into its four quarters (the order stack made: TL, TR, BL, BR), then the same layer reads each quarter, then merged into one vector per place, with quarter-specific weights 
-        x = (x + self.frame_position[:, :frames]).flatten(1, 2)  # [N, T x 64, width], one vector per frame, added to all 64 places of that frame
-        c = self.condition(act_emb)[:, :, None].expand(-1, -1, self.tokens, -1).flatten(1, 2)  # every token of a frame gets its frame's move
-        frame = torch.arange(frames, device=x.device).repeat_interleave(self.tokens)
-        mask = frame[None, :] <= frame[:, None]  # a token sees its own frame and the earlier ones
-        side = self.patches // 2
+        readings = self.slot(grids.unflatten(-1, (self.quarters, self.token_dim))).flatten(-2)  # each place's numbers split back into its quarters (the order stack made: TL, TR, BL, BR), the same layer reads each quarter  [N, T, places, quarters * slot_dim]
+        if self.fold_history:  # WARC: the frames of the history go into one token per place
+            if every_frame:
+                raise ValueError("every_frame needs the frames as tokens (fold_history false); folded, give every move its own sample")
+            missing = self.num_frames - frames  # frames the history lacks (fewer real frames so far): WARC's PAD, oldest first
+            if missing < 0:
+                raise ValueError(f"the grid predictor sees at most {self.num_frames} frames, got {frames}")
+            readings = torch.cat([self.pad.expand(count, missing, self.tokens, -1), readings], dim=1)  # [N, num_frames, places, quarters * slot_dim]
+            x = self.join(readings.permute(0, 2, 1, 3).flatten(-2)) + self.position  # per place its frames side by side, merged with frame- and quarter-specific weights  [N, places, width]
+            c = self.condition(act_emb[:, -1])  # the move whose result is predicted  [N, width]
+            if self.w_hist is not None:  # + the earlier moves (between the frames of the history), missing ones padded
+                c = c + self.w_hist(torch.cat([self.pad_action.expand(count, missing, -1), act_emb[:, :-1]], dim=1).flatten(1))
+            c, mask, frames = c[:, None], None, 1  # one condition for all places; the tokens are one "frame" of places
+        else:
+            x = self.join(readings) + self.position[:, None]  # merged into one vector per place, with quarter-specific weights
+            x = (x + self.frame_position[:, :frames]).flatten(1, 2)  # [N, T x 64, width], one vector per frame, added to all 64 places of that frame
+            c = self.condition(act_emb)[:, :, None].expand(-1, -1, self.tokens, -1).flatten(1, 2)  # every token of a frame gets its frame's move
+            frame = torch.arange(frames, device=x.device).repeat_interleave(self.tokens)
+            mask = frame[None, :] <= frame[:, None]  # a token sees its own frame and the earlier ones
+        side = self.patches // self.stack_side
         for mixer, block in zip(self.mixers, self.blocks):
             places = x.reshape(count * frames, side, side, -1).permute(0, 3, 1, 2)  # [N x T, width, 8, 8]
             x = x + mixer(places).permute(0, 2, 3, 1).reshape(count, frames * self.tokens, -1)  # each token adds what its 8 neighbours hold
-            x = block(x, c, mask)
-        last = self.norm(x).unflatten(1, (frames, self.tokens))  # [N, T, 64, width]: at every frame, read from it and the earlier frames
+            x = checkpoint(block, x, c, mask, use_reentrant=False) if self.checkpoint_blocks and self.training else block(x, c, mask)  # checkpoint: recomputed in the backward pass (memory only)
+        last = self.norm(x).unflatten(1, (frames, self.tokens))  # [N, T, places, width]: at every frame, read from it and the earlier frames (folded: T = 1)
         if not every_frame:  # [N, 64, width] keep only the last frame's 64 tokens; that frame's move is the one we predict the result of
             last, grids = last[:, -1], grids[:, -1]
         next_grid = grids + self.out(last) # for each place, the change of its four patch tokens added to the real input grid of the last frame. This is the "learn only the changes"

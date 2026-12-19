@@ -1,0 +1,38 @@
+# @package _global_
+# The scaled patch world model (branch patchjepa-scaled, 19 Dec 2026): the same model, losses and training as train/arc_lewm.yaml (switched on
+# with the same extensions.* overrides), but sized like WARC (models/warc), the tile-space baseline:
+#   input     the ARC grid itself, one pixel per cell (img_size 64, no resize), each cell as its colour ID: 16 channels, 1 for its
+#             colour (colours ids), as WARC's one-hot input (today: RGB, 3 channels, resized to 224)
+#   encoder   ViT-small (384 numbers per token) on 2 x 2-cell patches: 32 x 32 = 1,024 tokens, 96 numbers per cell (today ViT-tiny: 256 tokens
+#             of 4 x 4 cells, 12 per cell; WARC: 1,024 tokens of 2 x 2 cells, 512 numbers, 128 per cell)
+#   grid      every encoder token is a place (stack 1): 1,024 places of 2 x 2 cells, width 384 = 96 numbers per cell (today 64 places of
+#             8 x 8 cells, width 256 = 4 per cell), history folded into the tokens as WARC does (fold_history)
+#   memory    blocks recomputed in the backward pass (encoder_checkpointing, grid_predictor.checkpoint_blocks): the same gradients
+# The latent side (CLS -> 192-number latent, predictor, action encoder and decoder) stays as it is.
+#   python -m master_thesis.training.lewm --config-name train/arc_lewm_scaled extensions.rollout_loss=true ... trainer.max_steps=30000 trainer.max_epochs=-1
+
+defaults:
+  - arc_lewm
+  - _self_
+
+img_size: 64  # one pixel per cell
+colours: ids  # 16 channels per pixel, one per colour (WARC); training/lewm.py main() gives the ViT 16 input channels
+encoder_checkpointing: true  # read by training/lewm.py main()
+
+model:
+  encoder:
+    size: small  # 384 numbers per token, 6 heads
+    patch_size: 2  # 2 x 2 cells per token: 32 x 32 tokens
+  projector:
+    input_dim: 384  # the CLS token of ViT-small -> the 192-number latent
+  grid_predictor:
+    token_dim: 384
+    patches: 32  # 64 / 2 tokens per side
+    stack: 1  # every token is a place: 1,024 places
+    slot_dim: 384  # each token's reading keeps all its numbers (64 kept a quarter of a 4 x 4-cell token)
+    width: 384
+    heads: 8
+    dim_head: 48
+    mlp_dim: 1536
+    fold_history: true
+    checkpoint_blocks: true

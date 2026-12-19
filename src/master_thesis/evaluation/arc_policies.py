@@ -41,7 +41,7 @@ class LewmRolloutPlanner:
     import gymnasium as gym
     from stable_worldmodel.planning.solver.categorical_cem import CategoricalCEMSolver
 
-    from master_thesis.training.lewm import ArcGridToPixels
+    from master_thesis.training.lewm import ArcGridToPixels, arc_colours
 
     action_ids = [action.value for action in env.actions]
     assert action_ids == list(range(1, len(action_ids) + 1)), "the padding below assumes the actions ACTION1..n without gaps"
@@ -49,7 +49,7 @@ class LewmRolloutPlanner:
     self.device = device
     self.history = min(history, model.predictor.pos_embedding.shape[1])  # most real frames a plan starts from
     self.frames, self.actions = [np.asarray(grid).reshape(-1) for grid in played[0]], [int(action) for action in played[1]]  # the real grids so far and the action played in each (0 = ACTION1); the newest grid's action is still to come
-    self.to_pixels = ArcGridToPixels(img_size)  # same preprocessing as in training
+    self.to_pixels = ArcGridToPixels(img_size, arc_colours(model))  # same preprocessing as in training
     self.goal_grid = np.asarray(goal_grid).reshape(-1)
     self.goal_pixels = self._pixels([self.goal_grid])
     self.compare = ~ignore_cells if ignore_cells is not None else np.ones(self.goal_grid.size, dtype=bool)  # cells that decide "goal reached"

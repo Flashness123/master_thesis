@@ -32,6 +32,7 @@ planning:  # evaluate in the real ARC game during training along human solutions
 train_split: 0.8
 val_split: 0.1
 img_size: 224
+colours: rgb  # ARC cells as "rgb" (their palette colour, 3 channels, as LeWM's images) or "ids" (16 channels, 1 for the cell's colour: WARC's input); see ArcGridToPixels
 embed_dim: 192
 sampling:
   success_probability_sampling: 0.2

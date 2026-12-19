@@ -339,9 +339,9 @@ def encode_grids(model, img_size: int, grids, device: str):
   """
   exactly as in trainingTurn grids into latents with the checkpoint's encoder, 
   """
-  from master_thesis.training.lewm import ArcGridToPixels
+  from master_thesis.training.lewm import ArcGridToPixels, arc_colours
 
-  to_pixels = ArcGridToPixels(img_size)
+  to_pixels = ArcGridToPixels(img_size, arc_colours(model))
   unique, position = np.unique(np.asarray(grids, dtype=np.uint8).reshape(-1, 4096), axis=0, return_inverse=True)
   if not len(unique):  # nothing to encode, e.g. a set without rollout windows
     return np.zeros((0, D), np.float32)
@@ -709,12 +709,12 @@ class CemPlanner:
 
     from stable_worldmodel.planning.solver.categorical_cem import CategoricalCEMSolver
 
-    from master_thesis.training.lewm import ArcGridToPixels
+    from master_thesis.training.lewm import ArcGridToPixels, arc_colours
 
     self.device, self.replan_every = parameters.device, min(parameters.replan_every, parameters.horizon)
     self.history = min(parameters.history, model.predictor.pos_embedding.shape[1])  # most real frames a plan starts from
     self.frames, self.moves = [np.asarray(grid).reshape(-1) for grid in played[0]], [int(move) for move in played[1]]  # the real frames so far and the move (1-4) played in each; the newest frame's move is still to come
-    self.to_pixels = ArcGridToPixels(img_size)
+    self.to_pixels = ArcGridToPixels(img_size, arc_colours(model))
     self.goal = self.pixels([goal_grid])
     self.dummy_action = torch.zeros(1, 1, ACTION_DIM, device=parameters.device)  # JEPA.get_cost needs an action entry; the imagined plan replaces it
     self.queue = []  # the actions of the current plan still to play
@@ -767,7 +767,8 @@ class ExhaustivePlanner:
               turned into grids (64 places, 768 numbers each). For every plan the grid predictor imagines the grid after move 1,
               2, ..., 5. An imagined grid's distance to the goal grid: for each place the squared difference of its 768 numbers,
               added up over the 64 places. A place that already looks like the goal's adds about 0; a place that differs (the
-              player not there yet, the key in the wrong look) adds a lot.
+              player not there yet, the key in the wrong look) adds a lot. The plans are imagined in chunks of about 4 GB of grids:
+              with 64 places all at once, with the scaled model's 1,024 places (train/arc_lewm_scaled.yaml) about 500 at a time.
     "tiles"   for WARC (models/warc, training/warc.py), which imagines the frames themselves. For every plan it predicts the frame after
               move 1, 2, ..., 5 from the real frames before (slots before the level's start PAD_ID, as WARC learned at an episode's start),
               each cell its most likely colour, fed back as the next frame (as WARC's player). An imagined frame's distance to the goal
@@ -788,7 +789,7 @@ class ExhaustivePlanner:
   """
 
   def __init__(self, model, img_size: int, goal_grid, parameters, played=((), ())):
-    from master_thesis.training.lewm import ArcGridToPixels
+    from master_thesis.training.lewm import ArcGridToPixels, arc_colours
 
     self.model, self.device, self.cost_on = model, parameters.device, parameters.cost_on
     self.distance = getattr(parameters, "distance", "latent")  # how the distance to the goal is measured: "latent" (the CLS latent z, as before) or "grid" (the patch world model); callers that don't say get "latent"
@@ -802,7 +803,7 @@ class ExhaustivePlanner:
     self.replan_every = min(parameters.replan_every, parameters.horizon)
     self.history = min(parameters.history, model.grid_predictor.num_frames if self.distance == "grid" else model.hist_n if self.distance == "tiles" else model.num_hist if self.distance == "patches" else model.predictor.pos_embedding.shape[1])  # most real frames a plan starts from (runs before 17 Dec: the grid predictor saw 1)
     self.frames, self.moves = [np.asarray(grid).reshape(-1) for grid in played[0]], [int(move) for move in played[1]]  # the real frames so far and the move (1-4) played in each; the newest frame's move is still to come
-    self.to_pixels = ArcGridToPixels(img_size)
+    self.to_pixels = ArcGridToPixels(img_size, arc_colours(model))  # the model's own input: RGB, or colour IDs for runs trained with colours: ids
     if self.distance == "tiles":  # WARC compares colours, cell by cell: the goal frame as 64 x 64 colours
       self.goal_tiles = torch.as_tensor(np.asarray(goal_grid).reshape(64, 64), device=parameters.device).long()
     else:
@@ -834,17 +835,23 @@ class ExhaustivePlanner:
       if self.distance == "grid":  # patch world model: imagine all 1,024 plans on the grid
         start = self.model.encode_grid(self.pixels(self.frames[-real:])[0])  # the grids of the real frames, the one we are in now last: 64 places x 768 numbers each  [real, 64, 768]
         actions = self.model.action_encoder(torch.cat([past[0].expand(count, -1, -1), self.candidates[0]], dim=1))  # every plan as action latents: the moves played in the real frames before the current one, then its 5 moves  [1024, real - 1 + 5, 192]
-        # the grid predictor imagines all plans at once, each starting from the same real grids and feeding its own prediction back in after
-        # every move -> for every plan the grid after move 1, 2, 3, 4, 5  [1024, 5, 64, 768]
-        imagined = self.model.rollout_grid(start[None].expand(count, -1, -1, -1), actions)
         change_rate = self.model.grid_predictor.change_rate  # per place: how often it changed from one move to the next in training (step bar ~1, walls ~0)  [64]
         weight = 1 - change_rate if self.patch_tokens == "steady" else torch.ones_like(change_rate)  # how much each place counts in the distance  [64]
-        # how far each imagined grid is from the goal grid: per place the squared difference of its 768 numbers, times the place's weight,
-        # added up over the 64 places -> for every plan its distance to the goal after move 1, 2, ..., 5  [1024, 5]
-        grid_distance = ((imagined - self.goal_grid).square().sum(dim=-1) * weight).sum(dim=-1)
-        # how big one move usually is on the grid: the distance between every imagined grid and the one before it (all 1,024 x 5 imagined moves),
-        # and of those the median, leaving out the moves that change almost nothing (walking into a wall)
-        grid_moves = ((torch.cat([start[-1][None, None].expand(count, -1, -1, -1), imagined], dim=1).diff(dim=1).square().sum(dim=-1)) * weight).sum(dim=-1).flatten()
+        # the plans in chunks whose imagined grids take about 4 GB: with 64 places all plans fit at once (ls20's 1,024, wa30's 3,125: one chunk,
+        # exactly as before); the scaled model's 1,024 places (train/arc_lewm_scaled.yaml) would need 8 GB for ls20's plans, so ~500 at a time
+        chunk = max(1, int(4e9 // (self.sequences.shape[1] * start[0].numel() * 4)))  # plans per chunk: 4 GB / (5 imagined grids x places x numbers x 4 bytes)
+        grid_distance, grid_moves = [], []
+        for part in range(0, count, chunk):
+          # the grid predictor imagines the chunk's plans at once, each starting from the same real grids and feeding its own prediction back
+          # in after every move -> for every plan the grid after move 1, 2, 3, 4, 5  [plans, 5, 64, 768]
+          imagined = self.model.rollout_grid(start[None].expand(len(actions[part:part + chunk]), -1, -1, -1), actions[part:part + chunk])
+          # how far each imagined grid is from the goal grid: per place the squared difference of its 768 numbers, times the place's weight,
+          # added up over the 64 places -> for every plan its distance to the goal after move 1, 2, ..., 5  [plans, 5]
+          grid_distance.append(((imagined - self.goal_grid).square().sum(dim=-1) * weight).sum(dim=-1))
+          # how big one move usually is on the grid: the distance between every imagined grid and the one before it (for all 1,024 x 5 imagined
+          # moves, chunk by chunk), and of those the median below, leaving out the moves that change almost nothing (walking into a wall)
+          grid_moves.append(((torch.cat([start[-1][None, None].expand(len(imagined), -1, -1, -1), imagined], dim=1).diff(dim=1).square().sum(dim=-1)) * weight).sum(dim=-1).flatten())
+        grid_distance, grid_moves = torch.cat(grid_distance), torch.cat(grid_moves)  # [1024, 5], [1024 x 5]
         one_move = grid_moves[grid_moves > 1e-3 * grid_moves.max()].median()
         # every distance in moves ("this plan comes within 2.1 moves of the goal"). Dividing all plans by the same number cannot make one plan
         # better than another, except between plans whose costs differ only by rounding noise in the last digits (plans that share their first

@@ -104,21 +104,27 @@ class SaveCheckpointEvery(Callback):
       torch.save(self.model.state_dict(), self.folder / f"weights_step{step}.pt")  # loadable like weights.pt
 
 
-class ArcGridToPixels:  # ARC: flattened colour grid → normalized RGB image for the ViT
+class ArcGridToPixels:  # ARC: flattened colour grid → the ViT's input image: normalized RGB, or one channel per colour ID (as WARC)
   """
-  Convert an ARC-AGI-3 categorical 64x64 grid into RGB pixels for
-  vanilla LeWM's existing 3-channel ViT encoder.
+  Convert an ARC-AGI-3 categorical 64x64 grid into the image the ViT encoder reads.
 
   GETS:    grids [T, 4096] uint8, straight from the Lance `grid` column (float32 in datasets written before 20.10.26).
            T = 4 during LeWM training (one 4-state window), T = 1 in ppo.py.
            Each value is a colour INDEX 0..15; .long() below makes both dtypes the same indices.
-  DOES:    index -> RGB via a fixed 16-colour palette, resize 64 -> img_size (nearest,
+           colours -- "rgb": every cell its palette colour, 3 channels, as LeWM's images (the default). "ids": every cell its colour ID,
+                      16 channels with a 1 in the channel of its colour and 0 elsewhere: WARC's one-hot input (models/warc/model.py
+                      _patch_tokens), so no two colours start alike (in RGB the palette's 6 greys lie on one line). A run's choice is
+                      its config's colours (train/arc_lewm_scaled.yaml: ids); arc_colours(model) reads it off a loaded model.
+  DOES:    rgb: index -> RGB via a fixed 16-colour palette, resize 64 -> img_size (nearest,
            so no new colours are invented), then ImageNet-normalize.
-  RETURNS: pixels [T, 3, img_size, img_size] float32, ready for JEPA.encode's ViT.
+           ids: index -> one-hot over the 16 colours, resize 64 -> img_size (nearest), not normalized (WARC feeds plain 0/1).
+  RETURNS: pixels [T, 3, img_size, img_size] (rgb) or [T, 16, img_size, img_size] (ids) float32, ready for JEPA.encode's ViT.
   """
 
-  def __init__(self, img_size: int):
-    self.img_size = img_size
+  def __init__(self, img_size: int, colours: str = "rgb"):
+    if colours not in ("rgb", "ids"):
+      raise ValueError(f"colours must be 'rgb' or 'ids', got {colours!r}")
+    self.img_size, self.colours = img_size, colours
 
     # Official ARC-AGI-3 display palette.
     self.palette = torch.tensor(
@@ -156,6 +162,10 @@ class ArcGridToPixels:  # ARC: flattened colour grid → normalized RGB image fo
     if torch.any((grids < 0) | (grids > 15)):
       raise ValueError("ARC grid contains values outside 0..15")
 
+    if self.colours == "ids":  # WARC's input: one 0/1 channel per colour
+      pixels = F.one_hot(grids, len(self.palette)).permute(0, 3, 1, 2).float()  # [T, 64, 64] indices -> [T, 16, 64, 64]
+      return F.interpolate(pixels, size=(self.img_size, self.img_size, ), mode="nearest", )  # img_size 64 (the scaled model): one pixel per cell, unchanged
+
     palette = self.palette.to(grids.device)
 
     pixels = palette[grids]  #[T,64,64] indices -> [T,64,64,3] RGB
@@ -168,6 +178,9 @@ class ArcGridToPixels:  # ARC: flattened colour grid → normalized RGB image fo
     std = self.std.to(pixels.device)
 
     return (pixels - mean) / std  # normalized [T, 3, 224, 224]
+
+def arc_colours(model) -> str:  # the cell input a trained model's ViT reads, for ArcGridToPixels: "ids" if it has 16 input channels (trained with colours: ids), else "rgb" (also models without an HF ViT, as DINO-WM's DINOv2)
+  return "ids" if getattr(getattr(getattr(model, "encoder", None), "config", None), "num_channels", 3) == 16 else "rgb"
 
 class ArcActionEncoding:  # ARC: [id, x, y] → 9-D vector (7-way one-hot + normalized x + normalized y)
   """
@@ -230,18 +243,20 @@ class FrameChanges:  # both: raw frames → what every move of the window change
   Read off the frames, before they become the ViT's input, what each move of a window changes.
 
   GETS:    sample -- one window; its frames under source: ARC "grid" [T, 4096] colour indices, images "pixels" [T, 3, H, W] uint8.
+           places_side -- the grid predictor's places per side (8; the scaled model 32: places of 2 x 2 cells).
   DOES:    per move t -> t+1 (frame t to the next frame of the window, frameskip environment steps later) marks every cell/pixel that
            differs, a pixel by more than tolerance in one of its colour channels (ARC grids are exact: tolerance 0). A place of the grid
            predictor's 8 x 8 grid changes if any of its cells/pixels does (ARC: 8 x 8 cells, a 224 image: 28 x 28 pixels). A move is
            visible if more than min_changed cells/pixels changed (in ls20 a blocked move changes only the step counter, <= 10 cells).
-  RETURNS: the sample with "visible_change" [T] bool and "place_changes" [T, 64] float added; row t is the move after frame t, the
-           window's last frame has no move after it in the window (False / zeros, never used).
+  RETURNS: the sample with "visible_change" [T] bool and "place_changes" [T, places_side^2] float added (today [T, 64]); row t is the move
+           after frame t, the window's last frame has no move after it in the window (False / zeros, never used).
   """
 
-  def __init__(self, source: str, tolerance: int, min_changed: int):
+  def __init__(self, source: str, tolerance: int, min_changed: int, places_side: int = 8):
     self.source = source  # "grid" (ARC) or "pixels" (images)
     self.tolerance = tolerance
     self.min_changed = min_changed
+    self.places_side = places_side
 
   def __call__(self, sample: dict) -> dict:
     frames = sample[self.source]
@@ -250,9 +265,9 @@ class FrameChanges:  # both: raw frames → what every move of the window change
     else:
       changed = (frames[1:].int() - frames[:-1].int()).abs().amax(dim=1) > self.tolerance  # [T-1, H, W] the pixels each move changes (in any colour channel)
     visible = changed.flatten(1).sum(dim=1) > self.min_changed  # [T-1]
-    places = F.adaptive_max_pool2d(changed[:, None].float(), 8).flatten(1)  # [T-1, 64] whether any cell/pixel of the place changed, places row by row
+    places = F.adaptive_max_pool2d(changed[:, None].float(), self.places_side).flatten(1)  # [T-1, 64] whether any cell/pixel of the place changed, places row by row
     sample["visible_change"] = torch.cat([visible, visible.new_zeros(1)])
-    sample["place_changes"] = torch.cat([places, places.new_zeros(1, 64)])
+    sample["place_changes"] = torch.cat([places, places.new_zeros(1, places.shape[1])])
     return sample
 
 def build_dataset(cfg: DictConfig):  # opens the data as fixed-length windows and attaches the transforms
@@ -288,9 +303,10 @@ def build_dataset(cfg: DictConfig):  # opens the data as fixed-length windows an
                                   keys_to_load=list(cfg.data.keys_to_load), )
 
   arc = cfg.data.type == "arc"
-  changes = FrameChanges(source="grid" if arc else "pixels", tolerance=cfg.data.changes.tolerance, min_changed=cfg.data.changes.min_changed)  # first: it reads the raw frames
+  places_side = OmegaConf.select(cfg, "model.grid_predictor.patches", default=16) // OmegaConf.select(cfg, "model.grid_predictor.stack", default=2)  # the grid predictor's places per side (8; scaled 32); saved configs without one: 8
+  changes = FrameChanges(source="grid" if arc else "pixels", tolerance=cfg.data.changes.tolerance, min_changed=cfg.data.changes.min_changed, places_side=places_side)  # first: it reads the raw frames
   if arc:
-    frame_transform = dt.transforms.WrapTorchTransform(ArcGridToPixels(cfg.img_size), source="grid", target="pixels", )  # [4096]->[3,224,224]
+    frame_transform = dt.transforms.WrapTorchTransform(ArcGridToPixels(cfg.img_size, OmegaConf.select(cfg, "colours", default="rgb")), source="grid", target="pixels", )  # [4096]->[3,224,224] (colours ids: [16,img,img])
   else:  # LeWM's get_img_preprocessor: uint8 -> float in [0, 1], ImageNet-normalised, resized to img_size
     frame_transform = dt.transforms.Compose(dt.transforms.ToImage(**dt.dataset_stats.ImageNet, source="pixels", target="pixels"), dt.transforms.Resize(cfg.img_size, source="pixels", target="pixels"))
   if cfg.data.action_type == "categorical":
@@ -602,8 +618,13 @@ def lewm_forward(self, batch, stage, cfg, ):
       # predictor answers at every frame from it and the earlier frames of its chunk (a frame only looks back). So each chunk judges its moves from
       # 1, 2, ..., num_frames real frames, for the same work as judging every move from its own frame alone. Moves stay detached as for the grid loss.
       live_grids = grid_predictor.stack(patch_tokens).unflatten(0, embeddings.shape[:2])  # the grids of all frames, NOT cut off from the encoder  [B, T, 64, 768]
-      chunks = [slice(start, min(start + grid_predictor.num_frames, frames - 1)) for start in range(0, frames - 1, grid_predictor.num_frames)]  # frames 0..T-2 (each has a move after it) in chunks: 0-2, 3-5, 6
-      grid_change_logits = torch.cat([grid_predictor(live_grids[:, chunk], action_embeddings[:, chunk].detach(), with_change=True, every_frame=True)[1] for chunk in chunks], dim=1).flatten(0, 1)  # per move, in order  [B * (T-1), 64]
+      if grid_predictor.fold_history:  # the history folded into the tokens (WARC) has no frame axis to answer along: every move t its own sample, from frames t-2..t
+        # (the window's first moves from the 1 and 2 frames the window has, the others padded as at an episode's start; so more moves than above are judged from 3 frames)
+        histories = [slice(max(0, t + 1 - grid_predictor.num_frames), t + 1) for t in range(frames - 1)]  # moves 0..T-2: frames 0, 0-1, 0-2, 1-3, ..., 4-6
+        grid_change_logits = torch.stack([grid_predictor(live_grids[:, history], action_embeddings[:, history].detach(), with_change=True)[1] for history in histories], dim=1).flatten(0, 1)  # per move, in order  [B * (T-1), places]
+      else:
+        chunks = [slice(start, min(start + grid_predictor.num_frames, frames - 1)) for start in range(0, frames - 1, grid_predictor.num_frames)]  # frames 0..T-2 (each has a move after it) in chunks: 0-2, 3-5, 6
+        grid_change_logits = torch.cat([grid_predictor(live_grids[:, chunk], action_embeddings[:, chunk].detach(), with_change=True, every_frame=True)[1] for chunk in chunks], dim=1).flatten(0, 1)  # per move, in order  [B * (T-1), 64]
       grid_change_targets = batch["place_changes"][:, :-1].flatten(0, 1).float()  # per move t -> t+1 and place whether it changes, from the frames  [B * (T-1), 64]
       # Focal loss (Lin et al. 2017, arXiv:1708.02002): binary cross-entropy times alpha_t (1 - p_t)^gamma, so the many places it already gets right
       # (walls that never change, the step bar that always does) fade out and the rare, hard changes keep the loss. Summed and divided by the number
@@ -696,7 +717,14 @@ def main(cfg: DictConfig) -> None:
   else:
     with open_dict(cfg):  # its change output only with extensions.grid_change (model_config.json then rebuilds it for evaluation)
       cfg.model.grid_predictor.change_output = bool(cfg.extensions.grid_change)
+  if OmegaConf.select(cfg, "colours", default="rgb") == "ids":  # colour IDs (WARC's input, ArcGridToPixels): the ViT reads 16 channels, one per colour; model_config.json keeps it, so evaluation feeds the same (arc_colours)
+    if cfg.data.type != "arc":
+      raise ValueError("colours: ids is for ARC grids; images stay RGB")
+    with open_dict(cfg):
+      cfg.model.encoder.num_channels = 16
   model = hydra.utils.instantiate(cfg.model, )
+  if cfg.get("encoder_checkpointing"):  # the scaled model (train/arc_lewm_scaled.yaml): the ViT's layers are recomputed in the backward pass, the same gradients for less memory (1,024 frames x 1,025 tokens per step)
+    model.encoder.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 
   init_weights = cfg.get("init_weights")
 

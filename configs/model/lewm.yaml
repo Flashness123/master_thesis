@@ -68,3 +68,6 @@ grid_predictor:  # the patch world model: the 8 x 8 grid of the encoder's patch 
   cond_dim: ${embed_dim}
   num_frames: ${wm.history_size}  # the current grid plus the ones before it
   change_output: false  # one more output per place: does it change in this move
+  stack: 2  # patch tokens per side of a place: 2 x 2 (64 places of 8 x 8 cells); 1 = every token is a place (train/arc_lewm_scaled.yaml)
+  fold_history: false  # true: the history's frames go into one token per place, as WARC (train/arc_lewm_scaled.yaml); false: one token per place and frame
+  checkpoint_blocks: false  # recompute the blocks in the backward pass (memory only)

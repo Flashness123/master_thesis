@@ -49,7 +49,7 @@ def fit(args):
   """
   from master_thesis.evaluation.lewm_analysis import ACTION_DIM, ACTIONS, load_checkpoint
   from master_thesis.models.lewm.d_jepa import RelationalRanker, gate_choice, select_candidates
-  from master_thesis.training.lewm import ArcGridToPixels
+  from master_thesis.training.lewm import ArcGridToPixels, arc_colours
 
   folder = d_jepa_data_dir(GAME, args.name)
   parts = [np.load(path) for path in sorted(folder.glob("part*.npz"))]
@@ -61,7 +61,7 @@ def fit(args):
 
   # 1. every plan of every situation imagined and scored as ExhaustivePlanner does; 63 kept, described by the imagined latent closest to the goal
   model, info = load_checkpoint(args.checkpoint, args.device)
-  to_pixels = ArcGridToPixels(info["img_size"])
+  to_pixels = ArcGridToPixels(info["img_size"], arc_colours(model))
   pixels = lambda grid: to_pixels(torch.as_tensor(np.asarray(grid).reshape(1, -1), device=args.device))[None]  # with a batch and a time axis of 1
   sequences = torch.tensor(list(itertools.product(range(len(ACTIONS)), repeat=horizon)), device=args.device)  # the plans, in the order of `reached`  [P, horizon]
   plans = F.pad(F.one_hot(sequences, len(ACTIONS)).float(), (0, ACTION_DIM - len(ACTIONS)))[None]  # as LeWM's 9 numbers per move  [1, P, horizon, 9]

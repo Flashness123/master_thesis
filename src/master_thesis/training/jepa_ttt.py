@@ -19,7 +19,7 @@ import copy
 import numpy as np
 import torch
 
-from master_thesis.training.lewm import ArcActionEncoding, ArcGridToPixels
+from master_thesis.training.lewm import ArcActionEncoding, ArcGridToPixels, arc_colours
 
 
 def prediction_objective(train_config) -> dict:
@@ -58,7 +58,7 @@ class TestTimeTrainer:
     self.parameters = [parameter for module in trainable for parameter in module.parameters()]
     self.optimizer = torch.optim.AdamW(self.parameters, lr=lr, weight_decay=weight_decay)
     self.device = next(self.model.parameters()).device
-    self.to_pixels, self.encode_action = ArcGridToPixels(img_size), ArcActionEncoding()  # the training's preprocessing of grids and actions
+    self.to_pixels, self.encode_action = ArcGridToPixels(img_size, arc_colours(self.model)), ArcActionEncoding()  # the training's preprocessing of grids and actions
     self.objective, self.batch, self.clip = objective, batch, clip
     rollout = objective["rollout"]
     self.frames = max(objective["history_size"] + 1 if objective["one_step"] is not None else 0, rollout["context"] + rollout["num_preds"] if rollout else 0)  # as training/lewm.py build_dataset: 4 for the one-step loss, 8 for the rollout loss
